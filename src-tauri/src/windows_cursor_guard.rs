@@ -28,7 +28,7 @@ impl CursorGuard {
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
-                lpszClassName: windows_sys::w!("MyKVMRemoteCursorOwner"),
+                lpszClassName: windows_sys::w!("KVMFlowRemoteCursorOwner"),
                 ..Default::default()
             }) != 0
         }) {
@@ -37,7 +37,7 @@ impl CursorGuard {
         let window = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                windows_sys::w!("MyKVMRemoteCursorOwner"),
+                windows_sys::w!("KVMFlowRemoteCursorOwner"),
                 ptr::null(),
                 WS_POPUP,
                 -10_000,

@@ -6,7 +6,7 @@ use std::{
 
 pub(crate) fn validate_helper_binary(path: &Path) -> Result<(), String> {
     let invalid = || {
-        format!("input helper is missing or is not a valid Windows executable: {}. Reinstall MyKVM using the complete installer.", path.display())
+        format!("input helper is missing or is not a valid Windows executable: {}. Reinstall KVMFlow using the complete installer.", path.display())
     };
     let mut file = File::open(path).map_err(|error| format!("{} ({error})", invalid()))?;
     let length = file.metadata().map_err(|_| invalid())?.len();
@@ -80,7 +80,7 @@ pub(crate) fn run_elevated(args: &[String]) -> Result<(), String> {
     let handle = process.as_raw_handle().cast();
     let process_id = unsafe { GetProcessId(handle) };
     if unsafe { WaitForSingleObject(handle, 120_000) } != WAIT_OBJECT_0 {
-        return Err("Timed out waiting for the administrator input-service operation. Check MyKVM/input-service-install.json in Program Files.".into());
+        return Err("Timed out waiting for the administrator input-service operation. Check KVMFlow/input-service-install.json in Program Files.".into());
     }
     let mut exit_code = 0;
     if unsafe { GetExitCodeProcess(handle, &mut exit_code) } == 0 {

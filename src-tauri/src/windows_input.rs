@@ -18,10 +18,10 @@ pub const KEYBOARD_INPUT_MARKER: usize = 0x4D59_4B53;
 /// uiAccess foreground window (Task Manager — which ships `uiAccess="true"` — a
 /// UAC-elevated app, etc.) with `ERROR_ACCESS_DENIED`; the events are dropped
 /// silently, which reads to the user as "remote control just stopped" even
-/// though MyKVM is still running. Cursor MOVE keeps working because it goes
+/// though KVMFlow is still running. Cursor MOVE keeps working because it goes
 /// through SetCursorPos, not SendInput — so only clicks and keys die, exactly
 /// the reported symptom. Surface it instead of failing mutely (this replaces a
-/// leftover per-event debug write to C:\ProgramData\MyKVM\*.txt).
+/// leftover per-event debug write to C:\ProgramData\KVMFlow\*.txt).
 fn note_injection_refused(kind: &str, error: u32) {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 
@@ -38,8 +38,8 @@ fn note_injection_refused(kind: &str, error: u32) {
         log::warn!(
             "injected {kind} refused by Windows (error {error}): the foreground window \
              may run at a higher integrity level (Task Manager, a UAC prompt, an elevated app). \
-             The app retries such input through the MyKVM input service; if that service \
-             is not installed, install it in Settings or run MyKVM as administrator."
+             The app retries such input through the KVMFlow input service; if that service \
+             is not installed, install it in Settings or run KVMFlow as administrator."
         );
     } else {
         log::warn!("injected {kind} was refused: SendInput failed with error {error}");

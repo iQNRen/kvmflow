@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Webview};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const RELEASES_URL: &str = "https://github.com/XxMinor/mykvm/releases";
+// KVMFlow only ever installs its own releases: nothing here points at MyKVM, so
+// an upstream release can never replace this app. Publishing an update needs a
+// signing key whose public half goes into tauri.conf.json (see CONTRIBUTING.md).
+const RELEASES_URL: &str = "https://github.com/iqnren/kvmflow/releases";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,8 +32,8 @@ impl Default for UpdateChannel {
 impl UpdateChannel {
     fn endpoint(self) -> &'static str {
         match self {
-            Self::Stable => "https://github.com/XxMinor/mykvm/releases/latest/download/latest.json",
-            Self::Beta => "https://github.com/XxMinor/mykvm/releases/download/beta/latest.json",
+            Self::Stable => "https://github.com/iqnren/kvmflow/releases/latest/download/latest.json",
+            Self::Beta => "https://github.com/iqnren/kvmflow/releases/download/beta/latest.json",
         }
     }
 

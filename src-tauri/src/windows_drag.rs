@@ -431,7 +431,7 @@ unsafe fn drag_from_window_under_cursor(
     };
 
     let instance = GetModuleHandleW(std::ptr::null());
-    let class: Vec<u16> = "MyKVMDragSource".encode_utf16().chain(Some(0)).collect();
+    let class: Vec<u16> = "KVMFlowDragSource".encode_utf16().chain(Some(0)).collect();
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(DefWindowProcW),
         hInstance: instance,

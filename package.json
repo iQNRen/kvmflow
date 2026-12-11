@@ -1,10 +1,10 @@
 {
-  "name": "mykvm",
-  "version": "0.1.0",
+  "name": "kvmflow",
+  "version": "0.0.1",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/XxMinor/mykvm.git"
+    "url": "https://github.com/iqnren/kvmflow.git"
   },
   "type": "module",
   "scripts": {
@@ -18,7 +18,7 @@
     "tauri:bundle": "tauri build",
     "tauri:build:mac-arm": "tauri build --target aarch64-apple-darwin --bundles app,dmg --no-sign",
     "tauri:build:mac-signed": "tauri build --target aarch64-apple-darwin --bundles app,dmg",
-    "mac:sign-local": "scripts/sign-mac-app.sh /Applications/mykvm.app",
+    "mac:sign-local": "scripts/sign-mac-app.sh /Applications/KVMFlow.app",
     "mac:install-local": "scripts/install-mac-app.sh",
     "mac:build-install": "npm run tauri:build:mac-arm && npm run mac:install-local"
   },

@@ -26,6 +26,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+// Upstream wire name, kept so KVMFlow pairs with MyKVM peers (see lib.rs).
 const SERVER_NAME: &str = "mykvm.local";
 const MAX_DATAGRAM_BYTES: usize = 16 * 1024;
 // Clipboard images are sent as RGBA base64 over streams. The clipboard module
@@ -287,11 +288,11 @@ fn start_inner(
     let loop_connections = Arc::clone(&connections);
 
     thread::Builder::new()
-        .name("mykvm-quic-transport".into())
+        .name("kvmflow-quic-transport".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .thread_name("mykvm-quic")
+                .thread_name("kvmflow-quic")
                 .worker_threads(QUIC_WORKER_THREADS)
                 .build()
             {
@@ -1173,7 +1174,7 @@ mod tests {
 
     #[test]
     fn identity_is_stable_across_reloads() {
-        let dir = std::env::temp_dir().join("mykvm-quic-identity-stability-test");
+        let dir = std::env::temp_dir().join("kvmflow-quic-identity-stability-test");
         let _ = fs::remove_dir_all(&dir);
 
         let first = load_or_create_identity(&dir).expect("first identity load");
@@ -1201,7 +1202,7 @@ mod tests {
         };
         let port = free_port();
         let dir =
-            std::env::temp_dir().join(format!("mykvm-stream-input-{}-{port}", std::process::id()));
+            std::env::temp_dir().join(format!("kvmflow-stream-input-{}-{port}", std::process::id()));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (input_tx, input_rx) = mpsc::channel();
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -1287,7 +1288,7 @@ mod tests {
                 .port()
         };
         let dir = std::env::temp_dir().join(format!(
-            "mykvm-stream-reject-{}-{}",
+            "kvmflow-stream-reject-{}-{}",
             std::process::id(),
             free_port()
         ));
@@ -1370,7 +1371,7 @@ mod tests {
         let port = probe.local_addr().expect("test port address").port();
         drop(probe);
         let dir = std::env::temp_dir().join(format!(
-            "mykvm-quic-shutdown-test-{}-{port}",
+            "kvmflow-quic-shutdown-test-{}-{port}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

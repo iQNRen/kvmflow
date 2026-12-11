@@ -1,10 +1,7 @@
 name: Release
 
+# Releases are cut by hand: a push to main only runs CI.
 on:
-  push:
-    branches:
-      - main
-      - bate
   workflow_dispatch:
     inputs:
       channel:
@@ -192,7 +189,7 @@ jobs:
             echo ""
             echo "## Downloads"
             echo ""
-            echo "- macOS: download the .dmg, then drag MyKVM to Applications. The .app.tar.gz file is for automatic updates only."
+            echo "- macOS: download the .dmg, then drag KVMFlow to Applications. The .app.tar.gz file is for automatic updates only."
             echo "- Windows: download the .exe installer."
             echo "- Linux: download the AppImage, .deb, or .rpm package."
             echo ""
@@ -206,7 +203,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${{ steps.version.outputs.tag }}" -m "MyKVM ${{ steps.version.outputs.tag }}"
+          git tag -a "${{ steps.version.outputs.tag }}" -m "KVMFlow ${{ steps.version.outputs.tag }}"
           git push origin "${{ steps.version.outputs.tag }}"
 
       - name: Create draft release
@@ -218,7 +215,7 @@ jobs:
           RELEASE_NOTES: ${{ steps.version.outputs.release_notes }}
         run: |
           set -euo pipefail
-          args=("$TAG" --draft --title "MyKVM $TAG" --notes "$RELEASE_NOTES" --target "$GITHUB_SHA")
+          args=("$TAG" --draft --title "KVMFlow $TAG" --notes "$RELEASE_NOTES" --target "$GITHUB_SHA")
           gh release create "${args[@]}" --repo "$GITHUB_REPOSITORY"
 
   build:
@@ -288,7 +285,7 @@ jobs:
           fi
 
           probe="$(mktemp)"
-          printf 'mykvm updater signing key check' > "$probe"
+          printf 'kvmflow updater signing key check' > "$probe"
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
             npm exec -- tauri signer sign "$probe" --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" >/dev/null
           else
@@ -348,7 +345,7 @@ jobs:
             data.version = version;
             if (file === 'src-tauri/tauri.conf.json' && channel === 'beta') {
               data.plugins.updater.endpoints = [
-                'https://github.com/XxMinor/mykvm/releases/download/beta/latest.json',
+                'https://github.com/iqnren/kvmflow/releases/download/beta/latest.json',
               ];
             }
             fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
@@ -458,8 +455,8 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          KEYCHAIN="$RUNNER_TEMP/mykvm-signing.keychain-db"
-          KEYCHAIN_PW="mykvm-ci-keychain"
+          KEYCHAIN="$RUNNER_TEMP/kvmflow-signing.keychain-db"
+          KEYCHAIN_PW="kvmflow-ci-keychain"
           P12="$RUNNER_TEMP/cert.p12"
           CERT_PEM="$RUNNER_TEMP/cert.pem"
 
@@ -511,7 +508,7 @@ jobs:
           tauriScript: npm run tauri
           args: ${{ matrix.args }}
           tagName: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.tag || '' }}
-          releaseName: ${{ needs.prepare.outputs.channel == 'stable' && format('MyKVM {0}', needs.prepare.outputs.tag) || '' }}
+          releaseName: ${{ needs.prepare.outputs.channel == 'stable' && format('KVMFlow {0}', needs.prepare.outputs.tag) || '' }}
           releaseBody: ${{ needs.prepare.outputs.release_notes }}
           # Keep stable releases a DRAFT until latest.json is attached. Beta
           # builds only stage Actions artifacts and create no per-build release.
@@ -577,7 +574,7 @@ jobs:
           node --input-type=module <<'NODE'
           import path from 'node:path';
           import { stageUpdaterAssets } from './scripts/assemble-updater-manifest.mjs';
-          stageUpdaterAssets(JSON.parse(process.env.ARTIFACT_PATHS), path.join(process.env.RUNNER_TEMP, 'mykvm-beta-assets'));
+          stageUpdaterAssets(JSON.parse(process.env.ARTIFACT_PATHS), path.join(process.env.RUNNER_TEMP, 'kvmflow-beta-assets'));
           NODE
 
       - name: Keep beta packages in Actions until every platform is ready
@@ -585,7 +582,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: beta-${{ matrix.name }}
-          path: ${{ runner.temp }}/mykvm-beta-assets/*
+          path: ${{ runner.temp }}/kvmflow-beta-assets/*
           if-no-files-found: error
           retention-days: 7
 
@@ -640,7 +637,7 @@ jobs:
           if [[ "$CHANNEL" == "beta" ]]; then
             if ! gh release view beta --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               gh release create beta --draft --prerelease --latest=false \
-                --target "$GITHUB_SHA" --title "MyKVM bate" --notes "Rolling beta builds." \
+                --target "$GITHUB_SHA" --title "KVMFlow bate" --notes "Rolling beta builds." \
                 --repo "$GITHUB_REPOSITORY"
             fi
             # Each package URL contains its version. Keep the previous manifest
@@ -648,9 +645,9 @@ jobs:
             gh release upload beta dl/* --clobber --repo "$GITHUB_REPOSITORY"
             gh release upload beta latest.json --clobber --repo "$GITHUB_REPOSITORY"
           else
-            if [[ -f dl/mykvm-windows-x64-setup.exe ]]; then
-              gh release upload "$TAG" dl/mykvm-windows-x64-setup.exe \
-                dl/mykvm-windows-x64-setup.exe.sig --clobber --repo "$GITHUB_REPOSITORY"
+            if [[ -f dl/kvmflow-windows-x64-setup.exe ]]; then
+              gh release upload "$TAG" dl/kvmflow-windows-x64-setup.exe \
+                dl/kvmflow-windows-x64-setup.exe.sig --clobber --repo "$GITHUB_REPOSITORY"
             fi
             gh release upload "$TAG" latest.json --clobber --repo "$GITHUB_REPOSITORY"
           fi
@@ -672,7 +669,7 @@ jobs:
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" \
               -f sha="$GITHUB_SHA" -F force=true
             gh release edit beta --draft=false --prerelease --latest=false \
-              --title "MyKVM bate" --notes-file beta-notes.md --repo "$GITHUB_REPOSITORY"
+              --title "KVMFlow bate" --notes-file beta-notes.md --repo "$GITHUB_REPOSITORY"
           else
             gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
           fi

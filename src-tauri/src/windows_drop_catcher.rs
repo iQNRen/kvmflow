@@ -220,7 +220,7 @@ fn run_catcher_thread() {
             Ok(instance) => instance,
             Err(_) => return,
         };
-        let class_name = windows::core::w!("MyKvmEdgeDropCatcher");
+        let class_name = windows::core::w!("KvmflowEdgeDropCatcher");
         // A solid background so the window has real, hit-testable pixels — a
         // transparent/layered window is skipped by OLE drag hit-testing. It is
         // only on-screen for the instant a drag rests on the edge before the

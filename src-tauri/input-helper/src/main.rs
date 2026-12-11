@@ -2,7 +2,7 @@
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
-    eprintln!("mykvm-input-helper is only supported on Windows.");
+    eprintln!("kvmflow-input-helper is only supported on Windows.");
 }
 
 #[cfg(target_os = "windows")]
@@ -31,7 +31,7 @@ fn worker_status_due(
 mod status_tests {
     #[test]
     fn unavailable_desktop_does_not_receive_new_keys() {
-        use mykvm_lib::shared_input::InputCommand;
+        use kvmflow_lib::shared_input::InputCommand;
         let key = InputCommand::Key { key_code: 0x41, down: true };
         assert!(!super::worker_can_inject(false, &key));
         assert!(super::worker_can_inject(true, &key));
@@ -72,10 +72,10 @@ mod status_tests {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn worker_can_inject(desktop_ready: bool, command: &mykvm_lib::shared_input::InputCommand) -> bool {
+fn worker_can_inject(desktop_ready: bool, command: &kvmflow_lib::shared_input::InputCommand) -> bool {
     desktop_ready || matches!(command,
-        mykvm_lib::shared_input::InputCommand::ReleaseAll
-        | mykvm_lib::shared_input::InputCommand::SecureAttention)
+        kvmflow_lib::shared_input::InputCommand::ReleaseAll
+        | kvmflow_lib::shared_input::InputCommand::SecureAttention)
 }
 
 #[cfg(target_os = "windows")]
@@ -93,7 +93,7 @@ mod windows_helper {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use mykvm_lib::{
+    use kvmflow_lib::{
         headless_client::{self, HeadlessClientHandle},
         shared_input::{
             decode_input_command, input_helper_status_path, input_pipe_name, InputCommand,
@@ -263,7 +263,7 @@ mod windows_helper {
         if let Some(owner_sid) = service_args.owner_sid.clone() {
             let control_tx = event_tx.clone();
             if let Err(error) = thread::Builder::new()
-                .name("mykvm-service-control".into())
+                .name("kvmflow-service-control".into())
                 .spawn(move || run_control_pipe(control_tx, owner_sid))
             {
                 log_service_error("start service control pipe", &error.to_string());
@@ -775,7 +775,7 @@ mod windows_helper {
         let base = env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        let directory = base.join("MyKVM");
+        let directory = base.join("KVMFlow");
         if fs::create_dir_all(&directory).is_err() {
             return;
         }
@@ -1045,7 +1045,7 @@ mod windows_helper {
         fn parses_service_config_and_owner_sid() {
             let args = [
                 SERVICE_CONFIG_PATH_ARG,
-                r"C:\Users\client\AppData\Roaming\com.xzhpl.mykvm\layout.json",
+                r"C:\Users\client\AppData\Roaming\io.github.iqnren.kvmflow\layout.json",
                 SERVICE_OWNER_SID_ARG,
                 "S-1-5-21-1-2-3-1001",
             ]
@@ -1056,7 +1056,7 @@ mod windows_helper {
             assert_eq!(
                 parsed.config_path,
                 Some(PathBuf::from(
-                    r"C:\Users\client\AppData\Roaming\com.xzhpl.mykvm\layout.json"
+                    r"C:\Users\client\AppData\Roaming\io.github.iqnren.kvmflow\layout.json"
                 ))
             );
             assert_eq!(parsed.owner_sid.as_deref(), Some("S-1-5-21-1-2-3-1001"));
@@ -1074,7 +1074,7 @@ mod windows_helper {
         fn rejects_partial_headless_service_arguments() {
             let args = [
                 SERVICE_CONFIG_PATH_ARG,
-                r"C:\Users\client\AppData\Roaming\com.xzhpl.mykvm\layout.json",
+                r"C:\Users\client\AppData\Roaming\io.github.iqnren.kvmflow\layout.json",
             ]
             .map(OsString::from)
             .into_iter();

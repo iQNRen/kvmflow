@@ -20,6 +20,7 @@ use crate::{
     Device, LayoutState, NativeStageStatus, Screen,
 };
 
+// Upstream wire names, kept so KVMFlow pairs with MyKVM peers (see lib.rs).
 const INPUT_PROTOCOL: &str = "mykvm.input.v1";
 const INPUT_CONTROL_PROTOCOL: &str = "mykvm.input-control.v1";
 const EDGE_TOLERANCE: i32 = 80;
@@ -622,7 +623,7 @@ pub(crate) fn start_held_input_watchdog(sink: fn(InputCommand) -> bool) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = thread::Builder::new()
-            .name("mykvm-held-watchdog".into())
+            .name("kvmflow-held-watchdog".into())
             .spawn(move || loop {
                 thread::sleep(HELD_REFRESH);
                 let now = Instant::now();
@@ -1142,7 +1143,7 @@ fn input_receive_status(layout: &LayoutState, request_permission: bool) -> Nativ
     if !macos_accessibility_trusted(request_permission) {
         return NativeStageStatus {
             state: "error".into(),
-            detail: "macOS 需要给 MyKVM 辅助功能权限才能注入远端点击和键盘。请到 系统设置 > 隐私与安全性 > 辅助功能 启用 MyKVM，然后完全退出并重新打开应用。".into(),
+            detail: "macOS 需要给 KVMFlow 辅助功能权限才能注入远端点击和键盘。请到 系统设置 > 隐私与安全性 > 辅助功能 启用 KVMFlow，然后完全退出并重新打开应用。".into(),
         };
     }
 
@@ -1350,7 +1351,7 @@ fn start_platform_capture(
             Ok(tap) => tap,
             Err(_) => {
                 let _ = ready_tx.send(Err(
-                    "macOS 生产包需要单独授权辅助功能和输入监控。请到 系统设置 > 隐私与安全性 > 辅助功能 / 输入监控 启用 MyKVM，然后完全退出并重新打开应用。".into(),
+                    "macOS 生产包需要单独授权辅助功能和输入监控。请到 系统设置 > 隐私与安全性 > 辅助功能 / 输入监控 启用 KVMFlow，然后完全退出并重新打开应用。".into(),
                 ));
                 return;
             }
@@ -1786,7 +1787,7 @@ fn start_platform_capture(
                     last_hook_reinstall = Some(Instant::now());
                     log::warn!(
                         "Windows input kept arriving without hook callbacks for two seconds; \
-                         reinstalling MyKVM's input hooks (hook_tick={}, input_tick={})",
+                         reinstalling KVMFlow's input hooks (hook_tick={}, input_tick={})",
                         hook_watchdog.last_hook_tick,
                         hook_watchdog.last_input_tick,
                     );
@@ -1987,7 +1988,7 @@ fn no_target_status(layout: &LayoutState) -> NativeStageStatus {
         .filter(|device| device.role != "local" && device.online)
         .count();
     let detail = if remote_count == 0 {
-        "控制模式已开启，但布局里还没有远端设备。先让对方电脑运行 mykvm，再在 LAN devices 里 Scan 并 Add。"
+        "控制模式已开启，但布局里还没有远端设备。先让对方电脑运行 KVMFlow 或 MyKVM，再在 LAN devices 里 Scan 并 Add。"
     } else if online_remote_count == 0 {
         "控制模式已开启，但远端设备都被标记为离线。把要控制的设备切回 online 后再启动运行时。"
     } else {
@@ -3057,7 +3058,7 @@ fn note_windows_helper_unavailable(error: &str) {
     }
     log::info!(
         "input helper unavailable ({error}); lock-screen / UAC input needs the \
-         MyKVM input service — repair it from Settings if clicks and keys stop \
+         KVMFlow input service — repair it from Settings if clicks and keys stop \
          working while the screen is locked."
     );
 }
@@ -6996,7 +6997,7 @@ fn return_to_local_macos(context: &MacCaptureContext) {
 
 /// Re-assert cursor decouple + position lock while a remote session is active.
 ///
-/// When MyKVM is backgrounded (the normal state while controlling a remote),
+/// When KVMFlow is backgrounded (the normal state while controlling a remote),
 /// macOS can silently re-associate the physical mouse with the on-screen cursor
 /// despite an earlier `CGAssociateMouseAndMouseCursorPosition(false)`. The
 /// pointer then follows the mouse. Reuse the same drift-limited repin path used
@@ -7270,7 +7271,7 @@ pub(crate) fn set_macos_app_nap_suppressed(suppress: bool) {
             let reason = make_string(
                 string_class,
                 string_sel,
-                b"MyKVM forwarding keyboard and mouse\0".as_ptr() as *const c_char,
+                b"KVMFlow forwarding keyboard and mouse\0".as_ptr() as *const c_char,
             );
 
             let begin_sel =
@@ -7377,7 +7378,7 @@ fn set_macos_cursor_hidden_with_appkit(hidden: bool) {
 /// re-issue hide every 50ms. A transparent cursor has no hidden/visible state
 /// to flip: it just paints nothing, so there is nothing for WindowServer to
 /// "un-hide". `push`/`pop` modify this app's active cursor image, which is far
-/// more robust than the global hide counter when MyKVM is not frontmost.
+/// more robust than the global hide counter when KVMFlow is not frontmost.
 #[cfg(target_os = "macos")]
 fn set_macos_cursor_transparent(transparent: bool) {
     if transparent { crate::macos_cursor::push(); } else { crate::macos_cursor::pop(); }
@@ -7414,7 +7415,7 @@ fn repin_macos_cursor_if_drifted(
         return false;
     }
 
-    // When MyKVM is not frontmost, macOS can re-associate the cursor with the
+    // When KVMFlow is not frontmost, macOS can re-associate the cursor with the
     // physical mouse despite CGAssociateMouseAndMouseCursorPosition(false).
     // Re-pin only after actual drift and at a capped rate.
     if !set_macos_cursor_decoupled(true) {
@@ -7572,10 +7573,10 @@ fn move_macos_cursor_without_event_on_displays(
     CGDisplay::warp_mouse_cursor_position(point).is_ok()
 }
 
-/// Arms macOS to hide the pointer even when MyKVM is NOT the frontmost app.
+/// Arms macOS to hide the pointer even when KVMFlow is NOT the frontmost app.
 ///
 /// `CGDisplayHideCursor` / `[NSCursor hide]` are normally honored only while the
-/// calling app is frontmost, so once MyKVM is minimized / backgrounded / its
+/// calling app is frontmost, so once KVMFlow is minimized / backgrounded / its
 /// window is closed, the local cursor reappears at the screen edge during a
 /// crossing — the "not seamless, cursor shows up" symptom. Setting the private
 /// CGS connection property `SetsCursorInBackground` to true makes the hide stick

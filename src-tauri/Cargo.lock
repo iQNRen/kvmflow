@@ -2093,6 +2093,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvmflow"
+version = "0.0.1"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "core-foundation",
+ "core-graphics",
+ "foreign-types",
+ "if-addrs",
+ "image",
+ "log",
+ "quinn",
+ "rcgen",
+ "ring",
+ "rmp-serde",
+ "semver",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tar",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-log",
+ "tauri-plugin-process",
+ "tauri-plugin-updater",
+ "tempfile",
+ "tokio",
+ "windows",
+ "windows-core 0.61.2",
+ "windows-service",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "kvmflow-input-helper"
+version = "0.0.1"
+dependencies = [
+ "kvmflow",
+ "windows-service",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2325,51 +2370,6 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "thiserror 2.0.18",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mykvm"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "core-foundation",
- "core-graphics",
- "foreign-types",
- "if-addrs",
- "image",
- "log",
- "quinn",
- "rcgen",
- "ring",
- "rmp-serde",
- "semver",
- "serde",
- "serde_json",
- "socket2",
- "tar",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-log",
- "tauri-plugin-process",
- "tauri-plugin-updater",
- "tempfile",
- "tokio",
- "windows",
- "windows-core 0.61.2",
- "windows-service",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mykvm-input-helper"
-version = "0.1.0"
-dependencies = [
- "mykvm",
- "windows-service",
  "windows-sys 0.61.2",
 ]
 

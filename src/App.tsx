@@ -125,7 +125,7 @@ type WorkspaceTab = (typeof WORKSPACE_TABS)[number]["id"];
 
 const CLIENT_TABS: WorkspaceTab[] = ["settings"];
 const PERFORMANCE_SAMPLE_LIMIT = 32;
-const UPDATE_DISMISSED_VERSION_KEY = "mykvm:update:dismissedVersion";
+const UPDATE_DISMISSED_VERSION_KEY = "kvmflow:update:dismissedVersion";
 type UpdateStatus =
   | "idle"
   | "checking"
@@ -187,7 +187,7 @@ interface FileTransferProgressEntry {
   error: string | null;
 }
 
-const INPUT_SERVICE_OFFER_DISMISSED_KEY = "mykvm.inputServiceOfferDismissed";
+const INPUT_SERVICE_OFFER_DISMISSED_KEY = "kvmflow.inputServiceOfferDismissed";
 
 function App() {
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null);
@@ -462,11 +462,11 @@ function App() {
         if (
           active &&
           nextSnapshot.layout.machineRole === "client" &&
-          !localStorage.getItem("mykvm.clientAutostartInit")
+          !localStorage.getItem("kvmflow.clientAutostartInit")
         ) {
           void setAutostart(true)
             .then(() =>
-              localStorage.setItem("mykvm.clientAutostartInit", "1"),
+              localStorage.setItem("kvmflow.clientAutostartInit", "1"),
             )
             .catch(() => {});
         }
@@ -799,7 +799,7 @@ function App() {
   // not have to be running as administrator.
   const canManageInputService = usesWindowsChrome && machineRole === "client";
   // Without the input service a Windows client cannot be controlled while
-  // MyKVM restarts (every update) or before sign-in: offer it until it is
+  // KVMFlow restarts (every update) or before sign-in: offer it until it is
   // installed or the offer is dismissed (remembered across launches).
   const offerInputService =
     canManageInputService &&
@@ -2307,7 +2307,7 @@ function App() {
       <main className={shellClassName}>
         {renderWindowTitlebar()}
         <section className="loading-panel">
-          <p className="eyebrow">mykvm</p>
+          <p className="eyebrow">KVMFlow</p>
           <h1>{ui.loading.title}</h1>
           <p>{ui.loading.copy}</p>
           {errorMessage ? renderErrorDialog(errorMessage) : null}
@@ -2414,7 +2414,7 @@ function App() {
           <span className="brand-mark">mk</span>
           <div className="brand-copy">
             <div className="brand-title-row">
-              <strong>MyKVM</strong>
+              <strong>KVMFlow</strong>
               {hasActionableUpdate && availableUpdate ? (
                 <button
                   type="button"
@@ -2435,7 +2435,7 @@ function App() {
         </div>
 
         <div className="header-actions">
-          <nav className="header-tabs" aria-label="mykvm sections">
+          <nav className="header-tabs" aria-label="KVMFlow sections">
             {visibleTabs.map((tab) => (
               <button
                 key={tab.id}
@@ -3546,7 +3546,7 @@ function App() {
                 openRepository();
               }}
             >
-              MyKVM
+              KVMFlow
             </a>
           </span>
           <span>v{appVersion}</span>

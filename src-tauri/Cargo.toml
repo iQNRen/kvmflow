@@ -1,19 +1,19 @@
 [package]
-name = "mykvm"
-version = "0.1.0"
-description = "A cross-platform software KVM prototype"
-authors = ["XxMinor"]
+name = "kvmflow"
+version = "0.0.1"
+description = "One keyboard, mouse and clipboard across your computers"
+authors = ["KVMFlow contributors"]
 license = "MIT"
-repository = "https://github.com/XxMinor/mykvm"
+repository = "https://github.com/iqnren/kvmflow"
 edition = "2021"
 # std::fs::File::try_lock (the macOS single-instance lock) stabilized in 1.89.
 rust-version = "1.89"
-default-run = "mykvm"
+default-run = "kvmflow"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
-name = "mykvm_lib"
+name = "kvmflow_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 # The Windows-only lock-screen input helper lives in its own crate (input-helper/)

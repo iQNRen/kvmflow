@@ -73,7 +73,7 @@ unsafe fn run(file_name: &str, mode: &AtomicU8, progress: &dyn Fn() -> f32) {
     // SHGetFileInfo wants COM initialized on its thread.
     let _ = windows::Win32::System::Ole::OleInitialize(None);
     let instance = GetModuleHandleW(std::ptr::null());
-    let class = wide("MyKVMDragOverlay");
+    let class = wide("KVMFlowDragOverlay");
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(DefWindowProcW),
         hInstance: instance,

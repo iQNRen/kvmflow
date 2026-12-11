@@ -114,7 +114,7 @@ pub fn start(config_path: PathBuf) -> Result<Option<HeadlessClientHandle>, Strin
     let thread_transport = transport.clone();
     let fallback_layout = layout;
     let discovery_thread = thread::Builder::new()
-        .name("mykvm-headless-discovery".into())
+        .name("kvmflow-headless-discovery".into())
         .spawn(move || {
             let mut buffer = [0_u8; 4096];
             let mut last_announce = Instant::now() - Duration::from_secs(10);

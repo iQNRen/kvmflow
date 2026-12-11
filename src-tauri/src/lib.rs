@@ -75,7 +75,11 @@ const TRANSPORT_PORT_MAX: u16 = 65_535;
 // ports starting from the configured base, so two peers that landed on different
 // ports (e.g. 47833 and 47834) still reach each other.
 const DISCOVERY_PORT_SPAN: u16 = 8;
-const REPOSITORY_URL: &str = "https://github.com/XxMinor/mykvm";
+const REPOSITORY_URL: &str = "https://github.com/iqnren/kvmflow";
+// The wire identifiers keep their upstream `mykvm.*` names on purpose: they are
+// the interop contract that lets KVMFlow pair with a MyKVM peer. Renaming one
+// of them (or the QUIC certificate name, or the default ports) silently splits
+// the network in two.
 const DISCOVERY_PROTOCOL: &str = "mykvm.discovery.v1";
 // UDP discovery is a heartbeat, not the transport itself. Keep peers through
 // short announce gaps so online clients do not flicker offline in the UI.
@@ -118,8 +122,8 @@ const DRAG_CONTROL_FAILED: &str = "拖放控制失败";
 const FILE_TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
 const FILE_TRANSFER_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOG_MAX_FILE_SIZE_BYTES: u128 = 1024 * 1024;
-const AUTOSTART_ARG: &str = "--mykvm-autostart";
-const QUIT_EXISTING_ARG: &str = "--mykvm-quit-existing";
+const AUTOSTART_ARG: &str = "--kvmflow-autostart";
+const QUIT_EXISTING_ARG: &str = "--kvmflow-quit-existing";
 const INSTALL_INPUT_SERVICE_ARG: &str = "--install-input-service";
 const UNINSTALL_INPUT_SERVICE_ARG: &str = "--uninstall-input-service";
 const HELPER_PATH_ARG: &str = "--helper-path";
@@ -130,11 +134,11 @@ const FILE_TRANSFER_PROGRESS_EVENT: &str = "file-transfer-progress";
 const FILE_TRANSFER_PROGRESS_INTERVAL_MS: u64 = 100;
 
 #[cfg(target_os = "windows")]
-const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\MyKVM_SingleInstance";
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\KVMFlow_SingleInstance";
 #[cfg(target_os = "windows")]
-const ACTIVATE_INSTANCE_EVENT_NAME: &str = "Local\\MyKVM_ActivateWindow";
+const ACTIVATE_INSTANCE_EVENT_NAME: &str = "Local\\KVMFlow_ActivateWindow";
 #[cfg(target_os = "windows")]
-const QUIT_INSTANCE_EVENT_NAME: &str = "Local\\MyKVM_QuitExisting";
+const QUIT_INSTANCE_EVENT_NAME: &str = "Local\\KVMFlow_QuitExisting";
 
 static HOSTNAME_CACHE: OnceLock<Option<String>> = OnceLock::new();
 
@@ -146,7 +150,7 @@ static SINGLE_INSTANCE_MUTEX: OnceLock<Mutex<Option<SingleInstanceGuard>>> = Onc
 
 // Matches the `identifier` in tauri.conf.json.
 #[cfg(target_os = "macos")]
-const MACOS_BUNDLE_ID: &str = "com.xzhpl.mykvm";
+const MACOS_BUNDLE_ID: &str = "io.github.iqnren.kvmflow";
 
 // Holds the flock'd lock file for the process lifetime; the kernel releases
 // the lock when the process exits, however it exits.
@@ -636,7 +640,7 @@ struct FileTransferPacket {
     // instead of placing it immediately.
     #[serde(default)]
     drag_drop: bool,
-    // A device's log fetched by its peer: land it in the "MyKVM Remote Logs"
+    // A device's log fetched by its peer: land it in the "KVMFlow Remote Logs"
     // folder instead of the transfers folder.
     #[serde(default)]
     client_log: bool,
@@ -1273,7 +1277,7 @@ impl AppRuntime {
                 thread::sleep(Duration::from_millis(100));
             }
             return Err(
-                "MyKVM input service did not make its network takeover pipe available within 5 seconds. Check C:\\ProgramData\\MyKVM\\service.log."
+                "KVMFlow input service did not make its network takeover pipe available within 5 seconds. Check C:\\ProgramData\\KVMFlow\\service.log."
                     .into(),
             );
         }
@@ -1793,7 +1797,7 @@ fn diagnostic_info(app: &AppHandle, state: &AppRuntime) -> Result<DiagnosticInfo
     let firewall_hint = diagnostic_firewall_hint();
 
     let mut lines = vec![
-        "MyKVM diagnostics".to_string(),
+        "KVMFlow diagnostics".to_string(),
         format!("version: v{}", env!("CARGO_PKG_VERSION")),
         format!("platform: {}", current_platform()),
         format!("role: {}", layout.machine_role),
@@ -1891,9 +1895,9 @@ fn diagnostic_network_hint(devices: &[DiagnosticDevice]) -> String {
 #[cfg(target_os = "windows")]
 fn diagnostic_firewall_hint() -> String {
     if is_windows_process_elevated().unwrap_or(false) {
-        "Running as administrator; MyKVM attempts to add a Windows Defender Firewall UDP allow rule for this executable at startup.".into()
+        "Running as administrator; KVMFlow attempts to add a Windows Defender Firewall UDP allow rule for this executable at startup.".into()
     } else {
-        "Running as a standard user; MyKVM cannot add its Windows Defender Firewall rule automatically. If discovery drops, allow MyKVM UDP on Private networks.".into()
+        "Running as a standard user; KVMFlow cannot add its Windows Defender Firewall rule automatically. If discovery drops, allow KVMFlow UDP on Private networks.".into()
     }
 }
 
@@ -1991,9 +1995,9 @@ fn runtime_toggle_menu_label(started: bool) -> &'static str {
 
 fn runtime_tray_tooltip(started: bool) -> &'static str {
     if started {
-        "mykvm · 已启动"
+        "KVMFlow · 已启动"
     } else {
-        "mykvm · 已停止"
+        "KVMFlow · 已停止"
     }
 }
 
@@ -2438,7 +2442,7 @@ fn wait_for_input_service_ready(state: &AppRuntime) -> Result<InputServiceStatus
         }
         thread::sleep(Duration::from_millis(250));
     }
-    Err(format!("Input service did not become ready after installation: {last_error}. Check C:\\ProgramData\\MyKVM\\service.log."))
+    Err(format!("Input service did not become ready after installation: {last_error}. Check C:\\ProgramData\\KVMFlow\\service.log."))
 }
 
 #[tauri::command]
@@ -2527,14 +2531,14 @@ fn send_files_to_device_inner(
 }
 
 /// Ask an online peer (a client, or the paired controller) for its recent log.
-/// The log arrives asynchronously in the "MyKVM Remote Logs" folder (which this
+/// The log arrives asynchronously in the "KVMFlow Remote Logs" folder (which this
 /// opens); returns its path.
 /// Lock sync (controller side): when this machine locks, ask its online
 /// clients to lock as well. Polled, since neither platform hands a lock to a
 /// tray app without a window to receive it.
 fn spawn_lock_sync_watcher(app: AppHandle) {
     let _ = thread::Builder::new()
-        .name("mykvm-lock-sync".into())
+        .name("kvmflow-lock-sync".into())
         .spawn(move || {
             let mut was_locked = local_screen_locked();
             loop {
@@ -2692,7 +2696,7 @@ fn send_peer_request(state: &AppRuntime, device_id: &str, protocol: &str) -> Res
 }
 
 /// Ask an online peer (a client, or the paired controller) for its recent log.
-/// The log arrives asynchronously in the "MyKVM Remote Logs" folder (which this
+/// The log arrives asynchronously in the "KVMFlow Remote Logs" folder (which this
 /// opens); returns its path.
 #[tauri::command]
 fn fetch_client_log(
@@ -3958,7 +3962,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .try_state::<AppRuntime>()
         .map(|state| state.runtime_status().started)
         .unwrap_or(false);
-    let show_item = MenuItem::with_id(app, "show", "Show mykvm", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show", "Show KVMFlow", true, None::<&str>)?;
     let runtime_toggle_item = MenuItem::with_id(
         app,
         "runtime-toggle",
@@ -4069,7 +4073,7 @@ fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
     }
 
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("MyKVM")
+        .title("KVMFlow")
         .inner_size(1480.0, 960.0)
         .min_inner_size(1200.0, 760.0)
         .resizable(true)
@@ -4094,7 +4098,7 @@ fn set_main_window_visible(app: &AppHandle, visible: bool) {
         state.main_window_visible.store(visible, Ordering::Relaxed);
     }
     // With no window on screen (closed, or minimized — the visibility watcher
-    // catches the native yellow button / Cmd+M) MyKVM lives in the tray: drop
+    // catches the native yellow button / Cmd+M) KVMFlow lives in the tray: drop
     // out of the Dock and Cmd+Tab, and come back as a regular app when shown.
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(if visible {
@@ -4227,7 +4231,7 @@ fn current_privilege_status() -> PrivilegeStatus {
     let is_elevated = is_windows_process_elevated().unwrap_or(false);
 
     let detail = if is_elevated {
-        "Running as administrator. MyKVM can inject input into elevated desktop windows."
+        "Running as administrator. KVMFlow can inject input into elevated desktop windows."
     } else {
         "Standard user mode. Restart as administrator to control elevated desktop windows."
     };
@@ -4388,7 +4392,7 @@ fn acquire_windows_input_service_network_lease() -> Result<Option<std::fs::File>
             return Ok(None);
         }
         return Err(format!(
-            "WaitNamedPipeW(MyKVM service control) failed with Windows error {error}"
+            "WaitNamedPipeW(KVMFlow service control) failed with Windows error {error}"
         ));
     }
 
@@ -4408,7 +4412,7 @@ fn acquire_windows_input_service_network_lease() -> Result<Option<std::fs::File>
         if matches!(error, ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY) {
             return Ok(None);
         }
-        return Err(windows_last_error("CreateFileW(MyKVM service control)"));
+        return Err(windows_last_error("CreateFileW(KVMFlow service control)"));
     }
 
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
@@ -4426,7 +4430,7 @@ fn acquire_windows_input_service_network_lease() -> Result<Option<std::fs::File>
     } == 0
         || written != request.len() as u32
     {
-        return Err(windows_last_error("write MyKVM service takeover request"));
+        return Err(windows_last_error("write KVMFlow service takeover request"));
     }
 
     let mut ack = [0_u8; 1];
@@ -4443,7 +4447,7 @@ fn acquire_windows_input_service_network_lease() -> Result<Option<std::fs::File>
         || read != 1
         || ack[0] != 1
     {
-        return Err("MyKVM input service did not acknowledge network takeover.".into());
+        return Err("KVMFlow input service did not acknowledge network takeover.".into());
     }
 
     Ok(Some(file))
@@ -4670,8 +4674,8 @@ fn protected_input_helper_path() -> Result<PathBuf, String> {
             .map_err(|error| format!("invalid Program Files path: {error}"));
         CoTaskMemFree(Some(raw.as_ptr().cast()));
         Ok(PathBuf::from(program_files?)
-            .join("MyKVM")
-            .join("mykvm-input-helper.exe"))
+            .join("KVMFlow")
+            .join("kvmflow-input-helper.exe"))
     }
 }
 
@@ -4882,7 +4886,7 @@ fn stop_windows_input_service_and_wait() -> Result<(), String> {
             }
 
             if Instant::now() >= deadline {
-                return Err("timed out waiting for MyKVM input service to stop".into());
+                return Err("timed out waiting for KVMFlow input service to stop".into());
             }
             thread::sleep(Duration::from_millis(200));
         }
@@ -4947,7 +4951,7 @@ fn ensure_windows_input_service_firewall_rule(helper_path: &PathBuf) -> Result<(
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const RULE_NAME: &str = "MyKVM Headless Input (UDP-In)";
+    const RULE_NAME: &str = "KVMFlow Headless Input (UDP-In)";
     let _ = Command::new("netsh")
         .args([
             "advfirewall",
@@ -4995,7 +4999,7 @@ fn remove_windows_input_service_firewall_rule() {
             "firewall",
             "delete",
             "rule",
-            "name=MyKVM Headless Input (UDP-In)",
+            "name=KVMFlow Headless Input (UDP-In)",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -5084,16 +5088,16 @@ fn resolve_input_helper_path() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .ok_or_else(|| "current exe has no parent directory".to_string())?;
     let candidates = [
-        exe_dir.join("mykvm-input-helper.exe"),
-        exe_dir.join("mykvm-input-helper-x86_64-pc-windows-msvc.exe"),
+        exe_dir.join("kvmflow-input-helper.exe"),
+        exe_dir.join("kvmflow-input-helper-x86_64-pc-windows-msvc.exe"),
         exe_dir
             .join("resources")
-            .join("mykvm-input-helper-x86_64-pc-windows-msvc.exe"),
-        exe_dir.join("resources").join("mykvm-input-helper.exe"),
+            .join("kvmflow-input-helper-x86_64-pc-windows-msvc.exe"),
+        exe_dir.join("resources").join("kvmflow-input-helper.exe"),
     ];
 
     let mut error =
-        "input helper binary is missing; reinstall MyKVM using the complete installer".to_string();
+        "input helper binary is missing; reinstall KVMFlow using the complete installer".to_string();
     for path in candidates {
         match windows_service_install::validate_helper_binary(&path) {
             Ok(()) => return Ok(path),
@@ -5242,7 +5246,7 @@ pub fn relaunch_as_admin_if_needed() -> Result<bool, String> {
 
     // The startup copy has acquired the instance lock but has not started any
     // runtime yet. Release it so the elevated copy can take over immediately.
-    // Forward --mykvm-autostart so login launches still stay in the tray.
+    // Forward --kvmflow-autostart so login launches still stay in the tray.
     let args = env::args().skip(1).collect::<Vec<_>>();
     release_single_instance();
     launch_current_process_as_admin(&args)?;
@@ -7214,7 +7218,7 @@ fn file_transfer_target_for_device(
                 || peer.transport_public_key.trim().is_empty()
                 || peer.quic_port == 0
             {
-                return Err(format!("{} 版本过旧，请先升级 MyKVM。", controller.name));
+                return Err(format!("{} 版本过旧，请先升级 KVMFlow。", controller.name));
             }
             let host = if !peer.ip.trim().is_empty() {
                 peer.ip.clone()
@@ -7251,7 +7255,7 @@ fn file_transfer_target_for_device(
         if device.protocol_version != quic_transport::PROTOCOL_VERSION
             || device.transport_public_key.trim().is_empty()
         {
-            return Err(format!("{} 版本过旧，请先升级 MyKVM。", device.name));
+            return Err(format!("{} 版本过旧，请先升级 KVMFlow。", device.name));
         }
         let quic_port = normalize_quic_port(device.transport_port, device.quic_port);
         let host = file_transfer_host(&device.host)
@@ -7389,7 +7393,7 @@ fn send_transfer_file(
             true,
         );
         send_file_transfer_packet(quic_transport, target, probe)
-            .map_err(|_| "对端版本不支持文件夹，请先更新两端 MyKVM。".to_string())?;
+            .map_err(|_| "对端版本不支持文件夹，请先更新两端 KVMFlow。".to_string())?;
     }
     if let Some(reporter) = reporter {
         reporter.emit(transfer_id, file, 0, false, None);
@@ -7598,14 +7602,14 @@ fn finalize_received_transfer(temp: &Path, final_path: &mut PathBuf, directory: 
 // Where a transfer should land on the receiver.
 #[derive(Clone, Copy, PartialEq)]
 enum DropMode {
-    /// The MyKVM Transfers folder (the manual "send files" button).
+    /// The KVMFlow Transfers folder (the manual "send files" button).
     TransfersFolder,
     /// Straight onto the Desktop (edge drag-drop onto a non-Windows machine).
     Desktop,
     /// ShareMouse-style: stage, then drop into the folder under the cursor when
     /// the drag is released (else Desktop).
     DragDrop,
-    /// A device's log fetched on request; lands in the "MyKVM Remote Logs" folder.
+    /// A device's log fetched on request; lands in the "KVMFlow Remote Logs" folder.
     ClientLog,
     Clipboard,
 }
@@ -8147,7 +8151,7 @@ fn handle_file_transfer_packet(
     let drop_root = if packet.client_log {
         client_log_dir(app).ok()
     } else if packet.drag_drop {
-        Some(receive_root.join(".mykvm-drag-staging"))
+        Some(receive_root.join(".kvmflow-drag-staging"))
     } else if packet.drop_to_desktop {
         app.path().desktop_dir().ok()
     } else {
@@ -8165,23 +8169,23 @@ fn handle_file_transfer_packet(
 
 fn file_transfer_receive_root(app: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(downloads) = app.path().download_dir() {
-        return Ok(downloads.join("MyKVM Transfers"));
+        return Ok(downloads.join("KVMFlow Transfers"));
     }
 
     app.path()
         .app_data_dir()
-        .map(|directory| directory.join("MyKVM Transfers"))
+        .map(|directory| directory.join("KVMFlow Transfers"))
         .map_err(|error| format!("failed to resolve file transfer receive directory: {error}"))
 }
 
 /// Where logs fetched from other devices land.
 fn client_log_dir(app: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(downloads) = app.path().download_dir() {
-        return Ok(downloads.join("MyKVM Remote Logs"));
+        return Ok(downloads.join("KVMFlow Remote Logs"));
     }
     app.path()
         .app_data_dir()
-        .map(|directory| directory.join("MyKVM Remote Logs"))
+        .map(|directory| directory.join("KVMFlow Remote Logs"))
         .map_err(|error| format!("failed to resolve client log directory: {error}"))
 }
 
@@ -8228,7 +8232,7 @@ fn write_own_log_tail(app: &AppHandle, device_name: &str) -> Result<PathBuf, Str
 
     let tail = tail_of_file(&newest, CLIENT_LOG_TAIL_BYTES)
         .map_err(|error| format!("failed to read log: {error}"))?;
-    let header = format!("MyKVM diagnostics: pid={} version={} elevated={} {}\n", std::process::id(),
+    let header = format!("KVMFlow diagnostics: pid={} version={} elevated={} {}\n", std::process::id(),
         app.config().version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")),
         current_privilege_status().is_elevated, input::diagnostic_summary());
     let tail = [header.as_bytes(), tail.as_slice()].concat();
@@ -8512,7 +8516,7 @@ fn start_incoming_file_transfer(
     }
     let final_path = unique_transfer_destination(final_root, &file_name);
     let temp_path = receive_root.join(format!(
-        ".mykvm-{}-{}.part",
+        ".kvmflow-{}-{}.part",
         sanitize_transfer_id(&packet.transfer_id),
         file_name
     ));
@@ -9172,7 +9176,7 @@ fn should_send_public_announce(layout: &LayoutState) -> bool {
     // the server's apply_peer_presence picks it up within one announce cycle
     // (3 s) without relying solely on the reply path. The announce only
     // carries public fields (cluster_id, transport_public_key, host, screens)
-    // — never the pair_secret — and MyKVM is designed for trusted LANs, so
+    // — never the pair_secret — and KVMFlow is designed for trusted LANs, so
     // this does not lower the security posture.
     let _ = layout;
     true
@@ -9329,8 +9333,8 @@ fn probe_for_peer(local_peer: &LanPeer, host: &str, base_port: u16) -> Result<La
         _ => format!("UDP {base_port}"),
     };
     Err(format!(
-        "no mykvm peer answered at {host} ({port_hint}); \
-         make sure mykvm is running on that device and UDP is allowed"
+        "no KVMFlow or MyKVM peer answered at {host} ({port_hint}); \
+         make sure KVMFlow or MyKVM is running on that device and UDP is allowed"
     ))
 }
 
@@ -10114,8 +10118,8 @@ fn ensure_windows_firewall_rule() {
     if !is_windows_process_elevated().unwrap_or(false) {
         log::warn!(
             "skipping Windows Defender Firewall rule setup without administrator rights; \
-             if LAN peers cannot find this device, allow MyKVM through the firewall for all \
-             networks or relaunch MyKVM as administrator"
+             if LAN peers cannot find this device, allow KVMFlow through the firewall for all \
+             networks or relaunch KVMFlow as administrator"
         );
         return;
     }
@@ -10124,7 +10128,7 @@ fn ensure_windows_firewall_rule() {
         return;
     };
     let exe = exe.to_string_lossy().to_string();
-    let rule_name = "MyKVM (UDP-In)";
+    let rule_name = "KVMFlow (UDP-In)";
 
     // Drop any stale rule first so re-installs/path changes don't pile up.
     let _ = Command::new("netsh")
@@ -10159,13 +10163,13 @@ fn ensure_windows_firewall_rule() {
 
     match status {
         Ok(status) if status.success() => {
-            log::info!("ensured Windows Defender Firewall inbound UDP rule for MyKVM");
+            log::info!("ensured Windows Defender Firewall inbound UDP rule for KVMFlow");
         }
         _ => {
             log::warn!(
                 "could not add Windows Defender Firewall rule (administrator rights required); \
-                 if LAN peers cannot find this device, allow MyKVM through the firewall for all \
-                 networks or relaunch MyKVM as administrator"
+                 if LAN peers cannot find this device, allow KVMFlow through the firewall for all \
+                 networks or relaunch KVMFlow as administrator"
             );
         }
     }
@@ -11058,7 +11062,7 @@ mod tests {
             attempts: 0,
         })));
         let config_path =
-            std::env::temp_dir().join(format!("mykvm-pairing-stream-test-{}.json", now_ms()));
+            std::env::temp_dir().join(format!("kvmflow-pairing-stream-test-{}.json", now_ms()));
         let peers = Arc::new(Mutex::new(Vec::new()));
         let payload = encode_discovery_payload(
             "pair-confirm",
@@ -11117,7 +11121,7 @@ mod tests {
             attempts: 0,
         })));
         let config_path =
-            std::env::temp_dir().join(format!("mykvm-pairing-reject-test-{}.json", now_ms()));
+            std::env::temp_dir().join(format!("kvmflow-pairing-reject-test-{}.json", now_ms()));
         let peers = Arc::new(Mutex::new(Vec::new()));
         let payload = encode_discovery_payload(
             "pair-confirm",
@@ -12200,7 +12204,7 @@ mod tests {
 
     #[test]
     fn tail_of_file_returns_only_the_last_bytes() {
-        let path = std::env::temp_dir().join(format!("mykvm-tail-{}.log", random_hex(6)));
+        let path = std::env::temp_dir().join(format!("kvmflow-tail-{}.log", random_hex(6)));
         fs::write(&path, b"0123456789").expect("write");
         assert_eq!(tail_of_file(&path, 4).expect("tail"), b"6789");
         // Smaller than the cap: the whole file.

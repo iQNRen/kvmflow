@@ -44,10 +44,10 @@ export function assembleUpdaterManifest({ directory, repo, tag, version, channel
     throw new Error('Missing signed macOS updater .app.tar.gz artifact.')
   }
   const windows = files.find((name) => !name.endsWith('.sig') &&
-    !/mykvm-windows-x64(?:-.*)?-setup\.exe$/i.test(name) &&
+    !/kvmflow-windows-x64(?:-.*)?-setup\.exe$/i.test(name) &&
     (/setup\.exe$/i.test(name) || /\.msi$/i.test(name)))
   if (windows) {
-    const alias = beta ? `mykvm-windows-x64-${version}-setup.exe` : 'mykvm-windows-x64-setup.exe'
+    const alias = beta ? `kvmflow-windows-x64-${version}-setup.exe` : 'kvmflow-windows-x64-setup.exe'
     const signature = signatureFor(windows)
     if (!signature) throw new Error(`Missing signature for ${windows}.`)
     fs.copyFileSync(path.join(directory, windows), path.join(directory, alias))

@@ -36,7 +36,7 @@ impl KeyboardCapture {
         let worker_idle = Arc::clone(&idle);
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("mykvm-keyboard-capture".into())
+            .name("kvmflow-keyboard-capture".into())
             .spawn(move || {
                 let id = unsafe { GetCurrentThreadId() };
                 let mut message = MSG::default();

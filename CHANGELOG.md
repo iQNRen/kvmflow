@@ -1,5 +1,31 @@
 # Changelog
 
+## KVMFlow
+
+KVMFlow's own changes. Versions here start at 0.0.1 and are independent of MyKVM's numbering.
+
+### 0.0.1
+
+Fork of MyKVM v0.9.16. Speaks the same wire protocol, so it pairs with MyKVM 0.9.16 peers.
+
+#### Added
+
+- KVMFlow itself: its own name, bundle identifier, settings folder and permissions, versioned from 0.0.1. It can be installed next to MyKVM, but run only one of them at a time.
+
+#### Fixed
+
+- macOS as the controller: the mouse's back and forward buttons reach the other computer as back and forward. On MyKVM 0.9.16 they arrived as middle clicks.
+
+#### Changed
+
+- In-app updates read KVMFlow's own releases only. A MyKVM release can no longer replace the app.
+
+---
+
+## MyKVM history
+
+The sections below are MyKVM's changelog as it was at v0.9.16, kept unchanged.
+
 This file feeds the GitHub Release notes. Keep entries user-facing: describe what
 changed for someone *using* MyKVM, not the internal/CI plumbing. The release
 workflow publishes whatever is under `## [Unreleased]`, so move those entries

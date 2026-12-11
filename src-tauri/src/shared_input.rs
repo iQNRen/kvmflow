@@ -6,10 +6,10 @@ pub const RIGHT_BUTTON_MASK: u64 = 1 << 1;
 pub const MIDDLE_BUTTON_MASK: u64 = 1 << 2;
 pub const BACK_BUTTON_MASK: u64 = 1 << 3;
 pub const FORWARD_BUTTON_MASK: u64 = 1 << 4;
-pub const INPUT_PIPE_PREFIX: &str = r"\\.\pipe\mykvm-input-s";
-pub const INPUT_SERVICE_NAME: &str = "MyKVMInputService";
-pub const INPUT_SERVICE_DISPLAY_NAME: &str = "MyKVM Lock Screen Input Service";
-pub const SERVICE_CONTROL_PIPE: &str = r"\\.\pipe\mykvm-service-control";
+pub const INPUT_PIPE_PREFIX: &str = r"\\.\pipe\kvmflow-input-s";
+pub const INPUT_SERVICE_NAME: &str = "KVMFlowInputService";
+pub const INPUT_SERVICE_DISPLAY_NAME: &str = "KVMFlow Lock Screen Input Service";
+pub const SERVICE_CONTROL_PIPE: &str = r"\\.\pipe\kvmflow-service-control";
 pub const SERVICE_CONFIG_PATH_ARG: &str = "--config-path";
 pub const SERVICE_OWNER_SID_ARG: &str = "--owner-sid";
 
@@ -73,7 +73,7 @@ pub fn input_helper_status_path(session_id: u32) -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("MyKVM")
+    base.join("KVMFlow")
         .join(format!("input-helper-status-s{session_id}.txt"))
 }
 
