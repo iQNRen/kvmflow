@@ -36,6 +36,7 @@ export const TEXT = {
       maximize: "最大化",
       close: "隐藏",
       github: "GitHub",
+      basedOnUpstream: "基于 MyKVM",
     },
     loading: {
       title: "正在载入 KVMFlow",
@@ -128,7 +129,7 @@ export const TEXT = {
       activeDevice: "当前设备",
       clipboard: "剪贴板同步",
       clipboardCopy: "同步文字、图片和文件；文件同步需开启文件传输。",
-      fileTransfer: "文件传输 (bate)",
+      fileTransfer: "文件传输",
       fileTransferCopy:
         "拖放文件或文件夹到另一台设备。",
       lockSync: "锁屏同步",
@@ -152,7 +153,7 @@ export const TEXT = {
       updates: "应用更新",
       updateChannel: "更新通道",
       stableChannel: "正式版",
-      betaChannel: "测试版（bate）",
+      betaChannel: "测试版",
       updatesCopy: "下载新版并在安装后重启。",
       updatesBrowserCopy: "浏览器预览模式不会检查桌面端更新。",
       portableUpdateCopy:
@@ -286,6 +287,7 @@ export const TEXT = {
       maximize: "Maximize",
       close: "Hide",
       github: "GitHub",
+      basedOnUpstream: "based on MyKVM",
     },
     loading: {
       title: "Loading KVMFlow",
@@ -380,7 +382,7 @@ export const TEXT = {
       activeDevice: "Active Device",
       clipboard: "Clipboard Sync",
       clipboardCopy: "Sync text, images, and files. File sync requires File Transfer.",
-      fileTransfer: "File Transfer (bate)",
+      fileTransfer: "File Transfer",
       fileTransferCopy:
         "Drag files or folders to another device.",
       lockSync: "Lock sync",
@@ -404,7 +406,7 @@ export const TEXT = {
       updates: "App Updates",
       updateChannel: "Update channel",
       stableChannel: "Stable",
-      betaChannel: "Beta (bate)",
+      betaChannel: "Beta",
       updatesCopy: "Download the latest version and restart after installation.",
       updatesBrowserCopy: "Browser preview mode does not check desktop updates.",
       portableUpdateCopy:

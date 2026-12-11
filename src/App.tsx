@@ -27,6 +27,7 @@ import {
   minimizeMainWindow,
   openLogDirectory,
   openRepositoryUrl,
+  openUpstreamUrl,
   openUpdateReleasePage,
   probeLanPeer,
   readDiagnosticInfo,
@@ -55,7 +56,7 @@ import {
 } from "./desktopApi";
 import type { AppUpdateInfo } from "./desktopApi";
 import { compareVersions } from "./versions";
-import { APP_VERSION, REPOSITORY_URL } from "./constants";
+import { APP_VERSION, REPOSITORY_URL, UPSTREAM_URL } from "./constants";
 import { TEXT } from "./i18n";
 import type { AppText } from "./i18n";
 import {
@@ -2006,6 +2007,10 @@ function App() {
     void openRepositoryUrl();
   }
 
+  function openUpstream() {
+    void openUpstreamUrl();
+  }
+
   async function checkDesktopUpdate() {
     if (!isTauri()) {
       setUpdateStatus("current");
@@ -2411,7 +2416,7 @@ function App() {
       {renderWindowTitlebar()}
       <header className="app-header">
         <div className="brand-lockup">
-          <span className="brand-mark">mk</span>
+          <BrandMark />
           <div className="brand-copy">
             <div className="brand-title-row">
               <strong>KVMFlow</strong>
@@ -3548,6 +3553,20 @@ function App() {
             >
               KVMFlow
             </a>
+            {" · "}
+            <a
+              href={UPSTREAM_URL}
+              className="footer-link-button"
+              title={UPSTREAM_URL}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(event) => {
+                event.preventDefault();
+                openUpstream();
+              }}
+            >
+              {ui.common.basedOnUpstream}
+            </a>
           </span>
           <span>v{appVersion}</span>
         </span>
@@ -3748,6 +3767,25 @@ function formatZoom(value: number) {
 function shouldOfferPermissionRelaunch(message: string) {
   return ["辅助功能", "输入监控", "Accessibility", "Input Monitoring"].some(
     (keyword) => message.includes(keyword),
+  );
+}
+
+/** The KVMFlow mark: the app icon's two screens and the pointer crossing
+ *  between them (assets/brand/kvmflow-icon.svg). */
+function BrandMark() {
+  return (
+    <svg className="brand-mark" viewBox="0 0 36 36" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="kvmflow-mark" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#22d3ee" />
+          <stop offset="1" stopColor="#6366f1" />
+        </linearGradient>
+      </defs>
+      <rect width="36" height="36" rx="9" fill="url(#kvmflow-mark)" />
+      <rect x="7" y="10" width="9.5" height="16" rx="2" fill="#ffffff" />
+      <rect x="19.5" y="10" width="9.5" height="16" rx="2" fill="#ffffff" fillOpacity="0.6" />
+      <path d="M9 17.1h8.6v-3.3l7.4 4.2-7.4 4.2v-3.3H9z" fill="#1e1b4b" />
+    </svg>
   );
 }
 

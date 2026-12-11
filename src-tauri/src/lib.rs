@@ -76,6 +76,8 @@ const TRANSPORT_PORT_MAX: u16 = 65_535;
 // ports (e.g. 47833 and 47834) still reach each other.
 const DISCOVERY_PORT_SPAN: u16 = 8;
 const REPOSITORY_URL: &str = "https://github.com/iqnren/kvmflow";
+/// KVMFlow is a fork of MyKVM and speaks its wire protocol; the footer says so.
+const UPSTREAM_URL: &str = "https://github.com/XxMinor/mykvm";
 // The wire identifiers keep their upstream `mykvm.*` names on purpose: they are
 // the interop contract that lets KVMFlow pair with a MyKVM peer. Renaming one
 // of them (or the QUIC certificate name, or the default ports) silently splits
@@ -3069,6 +3071,11 @@ fn open_repository_url() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_upstream_url() -> Result<(), String> {
+    open_external_url(UPSTREAM_URL)
+}
+
+#[tauri::command]
 fn open_releases_url(channel: Option<updates::UpdateChannel>) -> Result<(), String> {
     open_external_url(&channel.unwrap_or_default().releases_url())
 }
@@ -3929,6 +3936,7 @@ pub fn run() {
             toggle_maximize_main_window,
             start_window_drag,
             open_repository_url,
+            open_upstream_url,
             open_releases_url,
             is_portable_mode
         ])
@@ -4020,8 +4028,28 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        tray = tray.icon(icon);
+    // macOS: a one-colour template glyph, so the menu bar icon follows the
+    // bar's own appearance instead of showing the full-colour app icon.
+    #[cfg(target_os = "macos")]
+    let app_icon_fallback = match tauri::image::Image::from_bytes(include_bytes!(
+        "../icons/tray-template.png"
+    )) {
+        Ok(glyph) => {
+            tray = tray.icon(glyph).icon_as_template(true);
+            false
+        }
+        Err(error) => {
+            log::warn!("menu bar glyph could not be loaded, using the app icon: {error}");
+            true
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let app_icon_fallback = true;
+
+    if app_icon_fallback {
+        if let Some(icon) = app.default_window_icon().cloned() {
+            tray = tray.icon(icon);
+        }
     }
 
     tray.build(app)?;

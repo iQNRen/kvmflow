@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { APP_VERSION, RELEASES_URL, REPOSITORY_URL } from './constants'
+import { APP_VERSION, RELEASES_URL, REPOSITORY_URL, UPSTREAM_URL } from './constants'
 import { defaultLayout } from './defaultLayout'
 import type {
   AppStateSnapshot,
@@ -400,6 +400,15 @@ export async function openRepositoryUrl(): Promise<void> {
   }
 
   await invoke('open_repository_url')
+}
+
+export async function openUpstreamUrl(): Promise<void> {
+  if (!isTauri()) {
+    window.open(UPSTREAM_URL, '_blank', 'noopener,noreferrer')
+    return
+  }
+
+  await invoke('open_upstream_url')
 }
 
 export async function openUpdateReleasePage(channel: UpdateChannel = 'stable'): Promise<void> {

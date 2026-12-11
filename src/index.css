@@ -11,6 +11,13 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   color-scheme: dark;
+  /* KVMFlow accent (indigo, the dark end of the icon gradient). Teal and
+     green stay reserved for "online" and success states. */
+  --accent: #818cf8;
+  --accent-fill: #4f46e5;
+  --accent-deep: #4338ca;
+  --accent-soft: rgba(129, 140, 248, 0.16);
+  --accent-ink: #c7d2fe;
 }
 
 * {
@@ -79,7 +86,7 @@ button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid #2786ff;
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 

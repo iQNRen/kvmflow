@@ -11,6 +11,8 @@ Fork of MyKVM v0.9.16. Speaks the same wire protocol, so it pairs with MyKVM 0.9
 #### Added
 
 - KVMFlow itself: its own name, bundle identifier, settings folder and permissions, versioned from 0.0.1. It can be installed next to MyKVM, but run only one of them at a time.
+- A new app icon, a menu bar glyph that follows the menu bar's appearance, and an indigo accent across the interface, so KVMFlow and MyKVM are told apart at a glance. `scripts/build-icons.sh` regenerates every icon from `assets/brand/`.
+- The footer links to MyKVM, the project KVMFlow is based on.
 
 #### Fixed
 

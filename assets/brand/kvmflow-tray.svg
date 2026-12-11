@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <!-- KVMFlow menu bar glyph, drawn in plain black: macOS recolours a template
+       image to suit light and dark menu bars. The menu bar shows it 18pt tall,
+       so this is the 2x grid and the glyph fills it (see scripts/build-icons.sh). -->
+  <!-- The screen you are on. -->
+  <rect x="2.5" y="4.5" width="12.5" height="27" rx="3.5" fill="none" stroke="#000000" stroke-width="2"/>
+  <!-- The other computer, waiting on the far side of the edge. -->
+  <rect x="21" y="4.5" width="12.5" height="27" rx="3.5" fill="#000000" fill-opacity="0.4" stroke="#000000" stroke-width="2"/>
+  <!-- One pointer crosses the edge and keeps going. -->
+  <path d="M6.5 16.6 H17.6 V12.4 L26.2 18 L17.6 23.6 V19.4 H6.5 Z" fill="#000000"/>
+</svg>
