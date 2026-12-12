@@ -15,6 +15,7 @@ KVMFlow is an independent MIT-licensed fork of [MyKVM](https://github.com/XxMino
 - **It only updates from itself.** In-app updates look at KVMFlow's own releases and can never be replaced by a MyKVM package.
 - **Compatible with MyKVM.** Same protocol, same default ports, same pairing. A peer on MyKVM 0.9.16 needs no change.
 - **One command says what is going on.** `kvmflow status` tells whether the app is running, whether macOS let it through, which computer is online but not ready, and what to do next.
+- **It only talks to its own network.** LAN discovery and the QUIC transport accept addresses on a network this computer is on, and addresses KVMFlow itself has just called. Anything else is dropped without a reply.
 
 ## Quick start
 
@@ -87,6 +88,7 @@ KVMFlow is for trusted networks.
 
 - Input, clipboard and files travel over an encrypted QUIC (TLS 1.3) connection pinned to the certificate the peer advertises.
 - Peers pair with a short code; a client only accepts its paired controller.
+- **It only listens to its own network.** Discovery packets, replies to pairing probes and QUIC connections are accepted from two kinds of address only: one on a network this computer has an interface on (loopback included), and one KVMFlow itself has just called. The second kind is what keeps a peer added by hand across a router, or reached through a forwarded port, working: once this computer has called it, its answers come through. Anything else is dropped before it is decoded, and nothing is sent back, so a port scan sees no one there.
 - LAN discovery is plaintext. Do not expose UDP 47833 and 47834 to the internet or an untrusted network.
 
 Default ports: UDP `47833` (discovery) and UDP `47834` (QUIC transport).
@@ -120,6 +122,7 @@ Commit prefixes, versioning and releases are described in [CONTRIBUTING.md](./CO
 | `src-tauri/src/lib.rs` | Tauri commands, LAN discovery, pairing, clipboard sync, file transfer, app state |
 | `src-tauri/src/input.rs` | Input capture, forwarding and injection |
 | `src-tauri/src/quic_transport.rs` | Encrypted QUIC transport with certificate pinning |
+| `src-tauri/src/local_net.rs` | Inbound filter: reads packets only from this computer's own networks and addresses it has called |
 | `src-tauri/src/status.rs` | `kvmflow status`: the state file a running app writes, and the "what to do next" rules |
 | `assets/brand/` | Icon sources; `scripts/build-icons.sh` regenerates every icon from them |
 

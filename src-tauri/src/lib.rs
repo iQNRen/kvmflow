@@ -35,6 +35,7 @@ mod drag_buffer;
 pub mod headless_client;
 mod input;
 mod input_guard;
+mod local_net;
 #[cfg(any(target_os = "windows", test))]
 mod native_drag;
 mod performance;
@@ -1121,6 +1122,9 @@ impl AppRuntime {
                 }
 
                 if let Ok((length, source)) = socket.recv_from(&mut buffer) {
+                    if !local_net::accepts(source) {
+                        continue;
+                    }
                     transport_packets.fetch_add(1, Ordering::Relaxed);
                     let payload = &buffer[..length];
 
@@ -9281,6 +9285,9 @@ fn scan_for_peers(local_peer: &LanPeer, base_port: u16) -> Result<Vec<LanPeer>, 
 
     while started.elapsed() < Duration::from_millis(1400) {
         if let Ok((length, source)) = socket.recv_from(&mut buffer) {
+            if !local_net::accepts(source) {
+                continue;
+            }
             if let Some(packet) = decode_discovery_packet(&buffer[..length]) {
                 if let Some(incoming) =
                     peer_from_discovery_packet(packet, source.ip().to_string(), &local_peer.id)
@@ -9316,6 +9323,9 @@ fn probe_known_peer_targets(local_peer: &LanPeer, targets: &[String]) -> Vec<Lan
         let Ok((length, source)) = socket.recv_from(&mut buffer) else {
             continue;
         };
+        if !local_net::accepts(source) {
+            continue;
+        }
         let Some(packet) = decode_discovery_packet(&buffer[..length]) else {
             continue;
         };
@@ -9355,6 +9365,9 @@ fn probe_for_peer(local_peer: &LanPeer, host: &str, base_port: u16) -> Result<La
     let mut buffer = [0_u8; 4096];
     while started.elapsed() < Duration::from_millis(1800) {
         if let Ok((length, source)) = socket.recv_from(&mut buffer) {
+            if !local_net::accepts(source) {
+                continue;
+            }
             if let Some(packet) = decode_discovery_packet(&buffer[..length]) {
                 if let Some(incoming) =
                     peer_from_discovery_packet(packet, source.ip().to_string(), &local_peer.id)
@@ -9399,6 +9412,9 @@ fn request_pairing_for_peer(
     let mut buffer = [0_u8; 4096];
     while started.elapsed() < Duration::from_millis(1800) {
         if let Ok((length, source)) = socket.recv_from(&mut buffer) {
+            if !local_net::accepts(source) {
+                continue;
+            }
             if let Some(packet) = decode_discovery_packet(&buffer[..length]) {
                 if let Some(incoming) =
                     peer_from_discovery_packet(packet, source.ip().to_string(), &local_peer.id)
@@ -9507,6 +9523,14 @@ fn send_discovery_packet_with_pairing(
     pairing: DiscoveryPairingFields,
 ) -> Result<(), String> {
     let payload = encode_discovery_payload(kind, local_peer, pairing)?;
+    // `send_to` resolves the address too; doing it here lets the filter learn
+    // it, so the answer is let back in wherever the peer is.
+    let target = target
+        .to_socket_addrs()
+        .map_err(|error| format!("failed to send discovery packet: {error}"))?
+        .next()
+        .ok_or_else(|| "failed to send discovery packet: the address resolved to nothing".to_string())?;
+    local_net::note_dialed(target.ip());
     socket
         .send_to(&payload, target)
         .map(|_| ())

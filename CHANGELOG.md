@@ -14,6 +14,7 @@ Fork of MyKVM v0.9.16. Speaks the same wire protocol, so it pairs with MyKVM 0.9
 - A new app icon, a menu bar glyph that follows the menu bar's appearance, and an indigo accent across the interface, so KVMFlow and MyKVM are told apart at a glance. `scripts/build-icons.sh` regenerates every icon from `assets/brand/`.
 - The footer links to MyKVM, the project KVMFlow is based on.
 - `kvmflow status`: from the command line, whether KVMFlow is running, which computers are online or ready, and what to do next, in the language chosen in the app. `--json` gives the same as JSON, `--log` adds the recent warnings, and the exit code is 0 when KVMFlow runs, 3 when it does not.
+- KVMFlow only listens to its own network. Discovery packets, replies to pairing probes and QUIC connections are accepted from a network this computer has an interface on, or from an address KVMFlow itself has called. A peer added by hand across a router still works, because calling it is what lets its answers in. Anything else is dropped without a reply.
 
 #### Fixed
 

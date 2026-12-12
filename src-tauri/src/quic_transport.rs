@@ -706,6 +706,11 @@ fn spawn_accept_loop(
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let remote = incoming.remote_address();
+            if !crate::local_net::accepts(remote) {
+                // No answer at all: to its sender the port might as well be closed.
+                incoming.ignore();
+                continue;
+            }
             let on_datagram = Arc::clone(&on_datagram);
             let on_stream = on_stream.clone();
             let stream_slots = Arc::clone(&stream_slots);
@@ -982,6 +987,8 @@ async fn establish_connection(
     key: &PeerKey,
 ) -> Result<quinn::Connection, String> {
     let config = client_config(peer)?;
+    // We called first, so this address is welcome to answer and to connect back.
+    crate::local_net::note_dialed(key.addr.ip());
     let connecting = endpoint
         .connect_with(config, key.addr, SERVER_NAME)
         .map_err(|error| format!("failed to start QUIC connection to {}: {error}", key.addr))?;

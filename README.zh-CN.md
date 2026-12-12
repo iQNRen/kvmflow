@@ -15,6 +15,7 @@ KVMFlow 是 [MyKVM](https://github.com/XxMinor/mykvm) v0.9.16 的独立分支，
 - **只从自己的发布更新。** 应用内更新只查 KVMFlow 自己的 releases，不会被 MyKVM 的安装包覆盖。
 - **与 MyKVM 兼容。** 协议、默认端口、配对方式都不变，对端的 MyKVM 0.9.16 不需要任何改动。
 - **一条命令看清状况。** `kvmflow status` 说出应用是否在运行、权限是否放行、哪台电脑在线没就绪，以及下一步该做什么。
+- **只和本地网络打交道。** 局域网发现和 QUIC 传输只接受本机所在网段的地址，以及 KVMFlow 自己主动联系过的地址；其它来源直接丢弃，不回一个包。
 
 ## 快速开始
 
@@ -87,6 +88,7 @@ KVMFlow 面向可信网络。
 
 - 输入、剪贴板和文件走加密的 QUIC（TLS 1.3）连接，并绑定对端广播的证书。
 - 设备之间用短配对码配对，客户端只接受已配对的主控端。
+- **只听本地网络。** 发现包、配对探测的回复和 QUIC 连接，只接受两类来源：本机某个网卡所在网段内的地址（回环地址也算），以及 KVMFlow 自己刚联系过的地址。后一类是为手动填 IP 的跨网段对端、或端口转发出来的对端留的：只要这台电脑先发起过，对方的回复就能进来。其它来源在解码之前就被丢弃，也不回应，端口扫描看不到这里有人。
 - 局域网发现是明文的。请勿把 UDP 47833 和 47834 暴露到公网或不可信网络。
 
 默认端口：UDP `47833`（发现）和 UDP `47834`（QUIC 传输）。
@@ -120,6 +122,7 @@ cd src-tauri && cargo check --workspace --all-targets && cargo test --lib
 | `src-tauri/src/lib.rs` | Tauri 命令、局域网发现、配对、剪贴板同步、文件传输、应用状态 |
 | `src-tauri/src/input.rs` | 输入捕获、转发和注入 |
 | `src-tauri/src/quic_transport.rs` | 带证书绑定的加密 QUIC 传输 |
+| `src-tauri/src/local_net.rs` | 入站过滤：只读本地网段和自己联系过的地址发来的包 |
 | `src-tauri/src/status.rs` | `kvmflow status`：运行时写下的状态文件，和「下一步做什么」的判断 |
 | `assets/brand/` | 图标源文件；`scripts/build-icons.sh` 从它们重新生成全部图标 |
 
