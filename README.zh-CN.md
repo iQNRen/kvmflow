@@ -14,6 +14,7 @@ KVMFlow 是 [MyKVM](https://github.com/XxMinor/mykvm) v0.9.16 的独立分支，
 - **Mac 做主控时鼠标侧键可用。** MyKVM 0.9.16 在控制另一台电脑时按后退、前进会变成中键，KVMFlow 按后退、前进转发。
 - **只从自己的发布更新。** 应用内更新只查 KVMFlow 自己的 releases，不会被 MyKVM 的安装包覆盖。
 - **与 MyKVM 兼容。** 协议、默认端口、配对方式都不变，对端的 MyKVM 0.9.16 不需要任何改动。
+- **一条命令看清状况。** `kvmflow status` 说出应用是否在运行、权限是否放行、哪台电脑在线没就绪，以及下一步该做什么。
 
 ## 快速开始
 
@@ -48,6 +49,37 @@ KVMFlow 是 [MyKVM](https://github.com/XxMinor/mykvm) v0.9.16 的独立分支，
    dst=~/Library/Application\ Support/io.github.iqnren.kvmflow
    mkdir -p "$dst" && cp "$src/layout.json" "$src"/quic-transport-*.der "$dst"/
    ```
+
+## 排查
+
+键鼠不能跨屏时，先问 KVMFlow 自己。应用运行期间每几秒把状态写进设置目录，`status` 命令读这份文件，按顺序给出下一步：
+
+```bash
+/Applications/KVMFlow.app/Contents/MacOS/kvmflow status
+```
+
+```
+KVMFlow 0.0.1 (macos)
+状态     运行中  ·  pid 13188  ·  2 秒前更新
+配置     /Users/you/Library/Application Support/io.github.iqnren.kvmflow
+应用     v0.0.1 · macos · 服务端 · 共享已启动
+端口     UDP 47833 发现 · QUIC 47834 传输
+输入     捕获 就绪 · 注入 未启动
+设备
+  ● This Mac  macos  本机  v0.0.1
+  ● PC  windows  受控端  在线·就绪  192.168.8.19  v0.9.16
+下一步
+  1. 都就绪了：把指针推过和「PC」相邻的屏幕边缘，就切到那台电脑。
+```
+
+没运行、缺权限、对端不在线或还没配对时，「下一步」换成对应的做法，包括要执行的 `tccutil` 命令。
+
+```bash
+/Applications/KVMFlow.app/Contents/MacOS/kvmflow status --json   # 给脚本和编码代理
+/Applications/KVMFlow.app/Contents/MacOS/kvmflow status --log    # 附上最近的告警
+```
+
+退出码是 `0`（运行中）、`3`（没有运行）或 `1`（出错）。提示跟随应用里选择的语言。`status.json` 里没有配对码，也没有配对密钥。
 
 ## 安全模型
 
@@ -88,6 +120,7 @@ cd src-tauri && cargo check --workspace --all-targets && cargo test --lib
 | `src-tauri/src/lib.rs` | Tauri 命令、局域网发现、配对、剪贴板同步、文件传输、应用状态 |
 | `src-tauri/src/input.rs` | 输入捕获、转发和注入 |
 | `src-tauri/src/quic_transport.rs` | 带证书绑定的加密 QUIC 传输 |
+| `src-tauri/src/status.rs` | `kvmflow status`：运行时写下的状态文件，和「下一步做什么」的判断 |
 | `assets/brand/` | 图标源文件；`scripts/build-icons.sh` 从它们重新生成全部图标 |
 
 ## 许可证

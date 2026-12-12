@@ -38,6 +38,7 @@ mod input_guard;
 #[cfg(any(target_os = "windows", test))]
 mod native_drag;
 mod performance;
+mod status;
 mod updates;
 #[cfg(any(target_os = "windows", test))]
 mod windows_service_install;
@@ -150,9 +151,9 @@ static WINDOWS_FIREWALL_ENSURED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static SINGLE_INSTANCE_MUTEX: OnceLock<Mutex<Option<SingleInstanceGuard>>> = OnceLock::new();
 
-// Matches the `identifier` in tauri.conf.json.
-#[cfg(target_os = "macos")]
-const MACOS_BUNDLE_ID: &str = "io.github.iqnren.kvmflow";
+// Matches the `identifier` in tauri.conf.json; the settings folder, the log
+// folder and the single-instance lock all sit under it.
+const BUNDLE_ID: &str = "io.github.iqnren.kvmflow";
 
 // Holds the flock'd lock file for the process lifetime; the kernel releases
 // the lock when the process exits, however it exits.
@@ -359,7 +360,7 @@ struct PairedController {
     paired_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct NativeStageStatus {
     state: String,
     detail: String,
@@ -3092,6 +3093,11 @@ fn is_portable_mode() -> Result<bool, String> {
 
 pub fn handle_process_control_args() -> bool {
     let args = env::args().collect::<Vec<_>>();
+    // `kvmflow status` only reads what a running instance wrote down, so it
+    // comes before anything that assumes this process is the only one.
+    if args.get(1).map(String::as_str) == Some(status::STATUS_ARG) {
+        status::run_command(&args[2..]);
+    }
     if args.iter().any(|arg| arg == QUIT_EXISTING_ARG) {
         request_existing_instance_quit();
         return true;
@@ -3187,7 +3193,7 @@ pub fn acquire_single_instance() -> bool {
     };
     let lock_dir = std::path::Path::new(&home)
         .join("Library/Application Support")
-        .join(MACOS_BUNDLE_ID);
+        .join(BUNDLE_ID);
     if std::fs::create_dir_all(&lock_dir).is_err() {
         return true;
     }
@@ -3203,6 +3209,11 @@ pub fn acquire_single_instance() -> bool {
     for _ in 0..20 {
         match file.try_lock() {
             Ok(()) => {
+                // For whoever looks at the file; `kvmflow status` reads the pid
+                // from status.json, which survives a duplicate launch truncating
+                // this file.
+                let mut file = file;
+                let _ = file.write_all(std::process::id().to_string().as_bytes());
                 let _ = MACOS_INSTANCE_LOCK.set(file);
                 return true;
             }
@@ -3250,7 +3261,7 @@ pub fn activate_existing_instance() -> bool {
         // Launch Services delivers this to the running instance as a Reopen
         // event, which the app already answers by showing the main window.
         return std::process::Command::new("open")
-            .args(["-b", MACOS_BUNDLE_ID])
+            .args(["-b", BUNDLE_ID])
             .status()
             .map(|status| status.success())
             .unwrap_or(false);
@@ -3670,6 +3681,7 @@ pub fn run() {
                 detected_layout,
             );
             app.manage(runtime);
+            status::spawn_writer(app.handle().clone(), config_dir.clone());
             let toggle_app = app.handle().clone();
             input::set_runtime_toggle_sender(Box::new(move || {
                 let app = toggle_app.clone();
