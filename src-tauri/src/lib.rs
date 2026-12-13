@@ -135,6 +135,12 @@ const INSTALL_INPUT_SERVICE_ARG: &str = "--install-input-service";
 const UNINSTALL_INPUT_SERVICE_ARG: &str = "--uninstall-input-service";
 const HELPER_PATH_ARG: &str = "--helper-path";
 const RUNTIME_STATE_EVENT: &str = "runtime-state-changed";
+const LAYOUT_STATE_EVENT: &str = "layout-state-changed";
+const OPEN_TAB_EVENT: &str = "open-workspace-tab";
+const POPOVER_WINDOW_LABEL: &str = "tray-popover";
+const POPOVER_WIDTH: f64 = 344.0;
+const POPOVER_HEIGHT: f64 = 492.0;
+static LAST_POPOVER_BLUR_MS: AtomicU64 = AtomicU64::new(0);
 const FILE_TRANSFER_PROGRESS_EVENT: &str = "file-transfer-progress";
 // Progress is emitted at most this often per file while sending (plus always on
 // completion) so a multi-GB transfer doesn't flood the webview with events.
@@ -1603,7 +1609,9 @@ fn save_layout(
     sync_runtime_toggle_shortcut(&state.app_handle)?;
     sync_screen_switch_shortcuts(&state.app_handle)?;
     sync_clipboard_paste_shortcut(&state.app_handle)?;
-    Ok(state.snapshot())
+    let snapshot = state.snapshot();
+    let _ = state.app_handle.emit(LAYOUT_STATE_EVENT, &snapshot);
+    Ok(snapshot)
 }
 
 fn merge_runtime_owned_layout_fields(
@@ -2824,6 +2832,26 @@ fn start_window_drag(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_main_window_tab(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    hide_popover_window_handle(&app);
+    show_main_window_handle(&app)?;
+    if let Some(tab) = tab {
+        let _ = app.emit(OPEN_TAB_EVENT, tab);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_popover_window(app: AppHandle) {
+    hide_popover_window_handle(&app);
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    request_app_quit(&app);
+}
+
+#[tauri::command]
 fn read_clipboard_text() -> Result<String, String> {
     clipboard::read_text()
 }
@@ -3654,6 +3682,15 @@ pub fn run() {
                     api.prevent_close();
                     let _ = hide_main_window_handle(window.app_handle());
                 }
+            } else if window.label() == POPOVER_WINDOW_LABEL {
+                if let WindowEvent::Focused(false) = event {
+                    LAST_POPOVER_BLUR_MS.store(now_ms(), Ordering::Relaxed);
+                    let _ = window.hide();
+                }
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .setup(|app| {
@@ -3932,6 +3969,7 @@ pub fn run() {
             } else {
                 show_main_window_handle(app.handle())?;
             }
+            let _ = ensure_popover_window(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3972,6 +4010,9 @@ pub fn run() {
             hide_main_window,
             toggle_maximize_main_window,
             start_window_drag,
+            open_main_window_tab,
+            hide_popover_window,
+            quit_app,
             open_repository_url,
             open_upstream_url,
             open_releases_url,
@@ -4031,7 +4072,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let mut tray = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .tooltip(runtime_tray_tooltip(runtime_started))
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => {
                 let _ = show_main_window_handle(app);
@@ -4048,20 +4089,17 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            let should_show = matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                if let Err(error) = toggle_popover_window(tray.app_handle(), rect) {
+                    log::warn!("tray popover toggle failed: {error}");
+                    let _ = show_main_window_handle(tray.app_handle());
                 }
-            );
-
-            if should_show {
-                let _ = show_main_window_handle(tray.app_handle());
             }
         });
 
@@ -4132,6 +4170,88 @@ fn destroy_main_window_handle(app: &AppHandle) -> Result<(), String> {
     result
 }
 
+fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(window) = app.get_webview_window(POPOVER_WINDOW_LABEL) {
+        return Ok(window);
+    }
+
+    WebviewWindowBuilder::new(
+        app,
+        POPOVER_WINDOW_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("KVMFlow Quick Menu")
+    .inner_size(POPOVER_WIDTH, POPOVER_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .build()
+    .map_err(|error| format!("failed to create tray popover window: {error}"))
+}
+
+fn hide_popover_window_handle(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(POPOVER_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+}
+
+fn toggle_popover_window(app: &AppHandle, rect: tauri::Rect) -> Result<(), String> {
+    let window = ensure_popover_window(app)?;
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+        return Ok(());
+    }
+    if now_ms().saturating_sub(LAST_POPOVER_BLUR_MS.load(Ordering::Relaxed)) < 250 {
+        return Ok(());
+    }
+
+    position_popover_near_tray(&window, app, rect);
+    window
+        .show()
+        .map_err(|error| format!("failed to show tray popover: {error}"))?;
+    #[cfg(target_os = "macos")]
+    macos_order_front_window(&window)?;
+    let _ = window.set_focus();
+    Ok(())
+}
+
+fn position_popover_near_tray(
+    window: &tauri::WebviewWindow,
+    app: &AppHandle,
+    rect: tauri::Rect,
+) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let icon_pos = rect.position.to_logical::<f64>(scale);
+    let icon_size = rect.size.to_logical::<f64>(scale);
+
+    let mut x = icon_pos.x + icon_size.width / 2.0 - POPOVER_WIDTH / 2.0;
+    let mut y = icon_pos.y + icon_size.height + 6.0;
+
+    if let Some(monitor) = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+    {
+        let mon_scale = monitor.scale_factor();
+        let mon_pos = monitor.position().to_logical::<f64>(mon_scale);
+        let mon_size = monitor.size().to_logical::<f64>(mon_scale);
+        let min_x = mon_pos.x + 8.0;
+        let max_x = (mon_pos.x + mon_size.width - POPOVER_WIDTH - 8.0).max(min_x);
+        x = x.clamp(min_x, max_x);
+
+        if icon_pos.y > mon_pos.y + mon_size.height / 2.0 {
+            y = (icon_pos.y - POPOVER_HEIGHT - 8.0).max(mon_pos.y + 8.0);
+        }
+    }
+
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+}
+
 fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
     if let Some(window) = app.get_webview_window("main") {
         return Ok(window);
@@ -4139,8 +4259,8 @@ fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
 
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("KVMFlow")
-        .inner_size(1480.0, 960.0)
-        .min_inner_size(1200.0, 760.0)
+        .inner_size(1040.0, 680.0)
+        .min_inner_size(880.0, 580.0)
         .resizable(true)
         .theme(Some(tauri::Theme::Dark))
         .visible(false)

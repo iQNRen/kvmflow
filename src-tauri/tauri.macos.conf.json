@@ -3,10 +3,10 @@
     "windows": [
       {
         "title": "KVMFlow",
-        "width": 1480,
-        "height": 960,
-        "minWidth": 1200,
-        "minHeight": 760,
+        "width": 1040,
+        "height": 680,
+        "minWidth": 880,
+        "minHeight": 580,
         "resizable": true,
         "visible": false,
         "theme": "Dark",

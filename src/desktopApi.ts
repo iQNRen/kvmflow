@@ -393,6 +393,30 @@ export async function toggleMaximizeMainWindow(): Promise<void> {
   await invoke('toggle_maximize_main_window')
 }
 
+export async function openMainWindowTab(tab?: 'layout' | 'devices' | 'settings'): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+
+  await invoke('open_main_window_tab', { tab: tab ?? null })
+}
+
+export async function hidePopoverWindow(): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+
+  await invoke('hide_popover_window')
+}
+
+export async function quitApp(): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+
+  await invoke('quit_app')
+}
+
 export async function openRepositoryUrl(): Promise<void> {
   if (!isTauri()) {
     window.open(REPOSITORY_URL, '_blank', 'noopener,noreferrer')

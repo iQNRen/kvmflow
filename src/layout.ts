@@ -212,3 +212,124 @@ function snapAxis(value: number, candidates: number[]) {
 export function getScreenById(layout: LayoutState, screenId: string) {
   return flattenScreens(layout).find((screen) => screen.id === screenId)
 }
+
+export interface SharedEdgeSegment {
+  key: string
+  orientation: 'vertical' | 'horizontal'
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+/** Finds touching screen edges across different devices so the canvas can highlight crossing bridges. */
+export function getSharedEdgeSegments(screens: FlattenedScreen[]): SharedEdgeSegment[] {
+  const tolerance = 6
+  const minOverlap = 24
+  const segments: SharedEdgeSegment[] = []
+
+  for (let i = 0; i < screens.length; i += 1) {
+    for (let j = i + 1; j < screens.length; j += 1) {
+      const a = screens[i]
+      const b = screens[j]
+      if (a.deviceId === b.deviceId) {
+        continue
+      }
+
+      const overlapTop = Math.max(a.y, b.y)
+      const overlapBottom = Math.min(a.y + a.height, b.y + b.height)
+      if (overlapBottom - overlapTop >= minOverlap) {
+        if (Math.abs(a.x + a.width - b.x) <= tolerance) {
+          const x = (a.x + a.width + b.x) / 2
+          segments.push({
+            key: `${a.id}-${b.id}-v`,
+            orientation: 'vertical',
+            x1: x,
+            y1: overlapTop + 10,
+            x2: x,
+            y2: overlapBottom - 10,
+          })
+        } else if (Math.abs(b.x + b.width - a.x) <= tolerance) {
+          const x = (b.x + b.width + a.x) / 2
+          segments.push({
+            key: `${b.id}-${a.id}-v`,
+            orientation: 'vertical',
+            x1: x,
+            y1: overlapTop + 10,
+            x2: x,
+            y2: overlapBottom - 10,
+          })
+        }
+      }
+
+      const overlapLeft = Math.max(a.x, b.x)
+      const overlapRight = Math.min(a.x + a.width, b.x + b.width)
+      if (overlapRight - overlapLeft >= minOverlap) {
+        if (Math.abs(a.y + a.height - b.y) <= tolerance) {
+          const y = (a.y + a.height + b.y) / 2
+          segments.push({
+            key: `${a.id}-${b.id}-h`,
+            orientation: 'horizontal',
+            x1: overlapLeft + 10,
+            y1: y,
+            x2: overlapRight - 10,
+            y2: y,
+          })
+        } else if (Math.abs(b.y + b.height - a.y) <= tolerance) {
+          const y = (b.y + b.height + a.y) / 2
+          segments.push({
+            key: `${b.id}-${a.id}-h`,
+            orientation: 'horizontal',
+            x1: overlapLeft + 10,
+            y1: y,
+            x2: overlapRight - 10,
+            y2: y,
+          })
+        }
+      }
+    }
+  }
+
+  return segments
+}
+
+/** Places local screens first and snaps remote devices cleanly side-by-side along touching edges. */
+export function autoArrangeLayout(layout: LayoutState): LayoutState {
+  const localDevice = layout.devices.find((device) => device.role === 'local')
+  const localScreens = localDevice?.screens ?? []
+  const anchorCenterY =
+    localScreens.length > 0
+      ? localScreens.reduce((sum, s) => sum + s.y + s.height / 2, 0) / localScreens.length
+      : 0
+
+  let cursorX =
+    localScreens.length > 0
+      ? Math.max(...localScreens.map((screen) => screen.x + screen.width))
+      : 0
+
+  const devices = layout.devices.map((device) => {
+    if (device.role === 'local' || device.screens.length === 0) {
+      return device
+    }
+
+    const deviceBounds = getLayoutBounds(device.screens)
+    const offsetX = cursorX - deviceBounds.minX
+    const deviceCenterY = deviceBounds.minY + deviceBounds.height / 2
+    const offsetY = Math.round(anchorCenterY - deviceCenterY)
+    cursorX += deviceBounds.width
+
+    return {
+      ...device,
+      screens: device.screens.map((screen) => ({
+        ...screen,
+        x: Math.round(screen.x + offsetX),
+        y: Math.round(screen.y + offsetY),
+      })),
+    }
+  })
+
+  return {
+    ...layout,
+    devices,
+  }
+}

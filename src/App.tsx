@@ -64,10 +64,13 @@ import {
   hotkeyFromKeyboardEvent,
   metaKeyLabelForPlatform,
 } from "./hotkeyInput";
+import { DeviceGlyph } from "./DeviceGlyph";
 import {
+  autoArrangeLayout,
   flattenScreens,
   getLayoutBounds,
   getScreenById,
+  getSharedEdgeSegments,
   moveScreen,
   screenPositionOverlaps,
   snapOverlappingScreenPosition,
@@ -413,32 +416,53 @@ function App() {
     }
 
     let active = true;
-    let unlistenRuntime: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
 
     void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<RuntimeStatus>("runtime-state-changed", ({ payload }) => {
-          if (!active) {
-            return;
-          }
+      .then(async ({ listen }) => {
+        const runtimeUnlisten = await listen<RuntimeStatus>(
+          "runtime-state-changed",
+          ({ payload }) => {
+            if (!active) {
+              return;
+            }
 
-          setSnapshot((current) =>
-            current
-              ? {
-                  ...current,
-                  runtime: payload,
-                }
-              : current,
-          );
-        }),
-      )
-      .then((unlisten) => {
+            setSnapshot((current) =>
+              current
+                ? {
+                    ...current,
+                    runtime: payload,
+                  }
+                : current,
+            );
+          },
+        );
+        const layoutUnlisten = await listen<AppStateSnapshot>(
+          "layout-state-changed",
+          ({ payload }) => {
+            if (active) {
+              setSnapshot(payload);
+            }
+          },
+        );
+        const tabUnlisten = await listen<string>(
+          "open-workspace-tab",
+          ({ payload }) => {
+            if (!active) {
+              return;
+            }
+            if (payload === "layout" || payload === "devices" || payload === "settings") {
+              setActiveTab(payload);
+            }
+          },
+        );
+
+        const created = [runtimeUnlisten, layoutUnlisten, tabUnlisten];
         if (active) {
-          unlistenRuntime = unlisten;
-          return;
+          unlisteners.push(...created);
+        } else {
+          created.forEach((unlisten) => unlisten());
         }
-
-        unlisten();
       })
       .catch(() => {
         // Runtime events are an instant UI sync path; polling remains the fallback.
@@ -446,7 +470,7 @@ function App() {
 
     return () => {
       active = false;
-      unlistenRuntime?.();
+      unlisteners.forEach((unlisten) => unlisten());
     };
   }, []);
 
@@ -759,6 +783,10 @@ function App() {
     bounds,
     metrics: boardMetrics,
   };
+  const sharedEdges = useMemo(
+    () => getSharedEdgeSegments(screens),
+    [screens],
+  );
   const machineRole = layout?.machineRole ?? "unset";
   const language = layout?.language ?? "cn";
   const themeMode = layout?.themeMode ?? "system";
@@ -2376,12 +2404,13 @@ function App() {
   const activeDevice = displayLayout.devices.find(
     (device) => device.id === layout.activeDeviceId,
   );
-  const onlineDeviceCount = displayLayout.devices.filter(
-    (device) => device.online,
-  ).length;
-  const runtimeStateLabel = runtime.started
-    ? ui.common.running
-    : ui.common.stopped;
+  const selectedScreenDevice = displayLayout.devices.find((device) =>
+    device.screens.some((screen) => screen.id === layout.selectedScreenId),
+  );
+  const tunedRemoteDevice =
+    (selectedScreenDevice && selectedScreenDevice.role !== "local"
+      ? selectedScreenDevice
+      : displayLayout.devices.find((device) => device.role !== "local")) ?? null;
   const roleLabel = ui.roles[machineRole];
   const lanPeers = runtime.discovery.peers;
   const fileTransferEnabled = layout.fileTransferEnabled;
@@ -2436,6 +2465,15 @@ function App() {
           <div className="brand-copy">
             <div className="brand-title-row">
               <strong>KVMFlow</strong>
+              <span className={`header-live-pill ${runtime.started ? "live" : ""}`}>
+                {runtime.started
+                  ? language === "cn"
+                    ? "已就绪"
+                    : "Ready"
+                  : language === "cn"
+                    ? "已暂停"
+                    : "Paused"}
+              </span>
               {hasActionableUpdate && availableUpdate ? (
                 <button
                   type="button"
@@ -2448,26 +2486,40 @@ function App() {
                 </button>
               ) : null}
             </div>
-            <span className="brand-subtitle">
-              {roleLabel} · {runtimeStateLabel} · {onlineDeviceCount}/
-              {layout.devices.length} {ui.common.online}
-            </span>
           </div>
         </div>
 
+        <nav className="header-tabs" aria-label="KVMFlow sections">
+          {visibleTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={currentTab === tab.id ? "active" : ""}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              {tab.id === "devices"
+                ? `${ui.tabs[tab.id]} (${layout.devices.length})`
+                : ui.tabs[tab.id]}
+            </button>
+          ))}
+        </nav>
+
         <div className="header-actions">
-          <nav className="header-tabs" aria-label="KVMFlow sections">
-            {visibleTabs.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                className={currentTab === tab.id ? "active" : ""}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                {ui.tabs[tab.id]}
-              </button>
-            ))}
-          </nav>
+          <button
+            type="button"
+            className="header-role-pill"
+            disabled={isSaving}
+            onClick={() =>
+              void setMachineRole(machineRole === "client" ? "server" : "client")
+            }
+            title={
+              language === "cn"
+                ? "点击切换主控端 / 受控端"
+                : "Click to switch Server / Client"
+            }
+          >
+            {roleLabel}
+          </button>
           <button
             type="button"
             className={`runtime-toggle-button ${runtime.started ? "running" : "stopped"} ${
@@ -2506,11 +2558,20 @@ function App() {
         <section className="workspace-shell">
           <section className="layout-panel">
             <div className="layout-toolbar">
-              <div>
-                <p className="eyebrow">{ui.layout.eyebrow}</p>
-                <h1>{ui.layout.title}</h1>
-              </div>
+              <p className="layout-hint">
+                {language === "cn"
+                  ? "拖动显示器摆放到与实际桌面一致；高亮边线代表鼠标可跨屏通道。"
+                  : "Drag displays to match your desk; glowing edges mark active crossing paths."}
+              </p>
               <div className="toolbar-actions">
+                <button
+                  type="button"
+                  className="secondary-button compact-button"
+                  disabled={isSaving || screens.length < 2}
+                  onClick={() => void persistLayout(autoArrangeLayout(layout))}
+                >
+                  {language === "cn" ? "✨ 自动对齐" : "✨ Auto Align"}
+                </button>
                 <span className={`status-pill ${isSaving ? "saving" : ""}`}>
                   {isSaving ? ui.common.saving : ui.common.synced}
                 </span>
@@ -2526,6 +2587,41 @@ function App() {
 
             <div className="layout-board" ref={boardRef}>
               <div className="board-grid" />
+              {sharedEdges.map((edge) => {
+                const left =
+                  boardViewport.metrics.offsetX +
+                  (edge.x1 - boardViewport.bounds.minX) * boardViewport.metrics.scale;
+                const top =
+                  boardViewport.metrics.offsetY +
+                  (edge.y1 - boardViewport.bounds.minY) * boardViewport.metrics.scale;
+                const width =
+                  edge.orientation === "vertical"
+                    ? 4
+                    : Math.max(
+                        12,
+                        (edge.x2 - edge.x1) * boardViewport.metrics.scale,
+                      );
+                const height =
+                  edge.orientation === "horizontal"
+                    ? 4
+                    : Math.max(
+                        12,
+                        (edge.y2 - edge.y1) * boardViewport.metrics.scale,
+                      );
+                return (
+                  <div
+                    key={edge.key}
+                    className="edge-bridge"
+                    aria-hidden="true"
+                    style={{
+                      left: edge.orientation === "vertical" ? left - 2 : left,
+                      top: edge.orientation === "horizontal" ? top - 2 : top,
+                      width,
+                      height,
+                    }}
+                  />
+                );
+              })}
               {screens.map((screen) => {
                 const rect = boardRect(screen);
                 const statusKind = screenStatusKind(screen);
@@ -2564,20 +2660,49 @@ function App() {
                     }
                     onKeyDown={(event) => handleScreenKeyDown(event, screen)}
                   >
-                    {statusKind === "local" ||
-                    statusKind === "online" ||
-                    statusKind === "offline" ? (
-                      <em className={`screen-status ${statusKind}`}>
-                        {screenStatusLabel(screen, {
-                          local: ui.devices.local,
-                          online: ui.common.online,
-                          offline: ui.common.offline,
-                        })}
-                      </em>
-                    ) : null}
-                    <strong>{screen.name}</strong>
-                    <span>{screen.deviceName}</span>
-                    <small>{screenResolutionLabel(screen)}</small>
+                    <div className="screen-card-top">
+                      <span className="screen-device-title">
+                        <DeviceGlyph platform={screen.platform} size={14} />
+                        <strong>{screen.deviceName}</strong>
+                      </span>
+                      {statusKind === "local" ||
+                      statusKind === "online" ||
+                      statusKind === "offline" ? (
+                        <em className={`screen-status ${statusKind}`}>
+                          {screenStatusLabel(screen, {
+                            local: ui.devices.local,
+                            online: ui.common.online,
+                            offline: ui.common.offline,
+                          })}
+                        </em>
+                      ) : null}
+                    </div>
+                    <div className="screen-wallpaper-preview">
+                      <small>{screenResolutionLabel(screen)}</small>
+                    </div>
+                    <div className="screen-card-bottom">
+                      <span>
+                        {PLATFORM_LABELS[screen.platform]} ·{" "}
+                        {screen.role === "local"
+                          ? language === "cn"
+                            ? "本机"
+                            : "This computer"
+                          : displayLayout.devices.find((d) => d.id === screen.deviceId)?.host ||
+                            screen.name}
+                      </span>
+                      <small>
+                        {screen.role === "local"
+                          ? runtime.capture.state === "ready"
+                            ? language === "cn"
+                              ? "● 捕获正常"
+                              : "● Capture ready"
+                            : screen.name
+                          : `${(
+                              displayLayout.devices.find((d) => d.id === screen.deviceId)
+                                ?.pointerSpeed ?? 1
+                            ).toFixed(1)}×`}
+                      </small>
+                    </div>
                   </button>
                 );
               })}
@@ -2611,6 +2736,130 @@ function App() {
                 </button>
               </div>
             </div>
+            {tunedRemoteDevice ? (
+              <div className="layout-device-bar">
+                <div className="layout-slider-item">
+                  <div className="layout-slider-head">
+                    <span>
+                      {tunedRemoteDevice.name}{" "}
+                      {language === "cn" ? "指针速度" : "Pointer speed"}
+                    </span>
+                    <strong>{(tunedRemoteDevice.pointerSpeed ?? 1).toFixed(1)}×</strong>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="2.0"
+                    step="0.1"
+                    value={tunedRemoteDevice.pointerSpeed ?? 1}
+                    onChange={(event) => {
+                      const nextSpeed = Number(event.target.value);
+                      setSnapshot((current) =>
+                        current
+                          ? {
+                              ...current,
+                              layout: {
+                                ...current.layout,
+                                devices: current.layout.devices.map((device) =>
+                                  device.id === tunedRemoteDevice.id
+                                    ? { ...device, pointerSpeed: nextSpeed }
+                                    : device,
+                                ),
+                              },
+                            }
+                          : current,
+                      );
+                    }}
+                    onPointerUp={() => {
+                      if (layout) void persistLayout(layout);
+                    }}
+                    onKeyUp={() => {
+                      if (layout) void persistLayout(layout);
+                    }}
+                  />
+                </div>
+                <div className="layout-slider-item">
+                  <div className="layout-slider-head">
+                    <span>{language === "cn" ? "滚轮速度" : "Scroll speed"}</span>
+                    <strong>{(tunedRemoteDevice.scrollSpeed ?? 1).toFixed(1)}×</strong>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="3.0"
+                    step="0.1"
+                    value={tunedRemoteDevice.scrollSpeed ?? 1}
+                    onChange={(event) => {
+                      const nextScroll = Number(event.target.value);
+                      setSnapshot((current) =>
+                        current
+                          ? {
+                              ...current,
+                              layout: {
+                                ...current.layout,
+                                devices: current.layout.devices.map((device) =>
+                                  device.id === tunedRemoteDevice.id
+                                    ? { ...device, scrollSpeed: nextScroll }
+                                    : device,
+                                ),
+                              },
+                            }
+                          : current,
+                      );
+                    }}
+                    onPointerUp={() => {
+                      if (layout) void persistLayout(layout);
+                    }}
+                    onKeyUp={() => {
+                      if (layout) void persistLayout(layout);
+                    }}
+                  />
+                </div>
+                <div className="layout-bar-actions">
+                  <label className="layout-invert-toggle">
+                    <span>{language === "cn" ? "反转远端滚轮" : "Invert scroll"}</span>
+                    <button
+                      type="button"
+                      className="ios-pill-switch"
+                      aria-pressed={tunedRemoteDevice.invertScroll}
+                      aria-label={language === "cn" ? "反转远端滚轮" : "Invert scroll"}
+                      onClick={() =>
+                        updateLayout((current) => ({
+                          ...current,
+                          devices: current.devices.map((device) =>
+                            device.id === tunedRemoteDevice.id
+                              ? { ...device, invertScroll: !device.invertScroll }
+                              : device,
+                          ),
+                        }))
+                      }
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="secondary-button compact-button"
+                    onClick={() => setEditingDevice(tunedRemoteDevice)}
+                  >
+                    {language === "cn" ? "设备设置" : "Device"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="layout-device-bar layout-device-bar-empty">
+                <span>
+                  {language === "cn"
+                    ? "尚未添加远端设备：在局域网打开另一台 KVMFlow / MyKVM，或点击右侧手动添加。"
+                    : "No remote device yet: open KVMFlow / MyKVM on another computer, or add one manually."}
+                </span>
+                <button
+                  type="button"
+                  className="primary-button compact-button"
+                  onClick={() => setActiveTab("devices")}
+                >
+                  {language === "cn" ? "配对新设备 →" : "Pair device →"}
+                </button>
+              </div>
+            )}
           </section>
         </section>
       ) : null}
@@ -2681,9 +2930,9 @@ function App() {
                       className={`connection-row ${addedDevice?.id === layout.activeDeviceId ? "active" : ""}`}
                     >
                       <div className="connection-main">
-                        <span
-                          className="device-badge device-badge-online"
-                        />
+                        <div className="connection-icon-box online">
+                          <DeviceGlyph platform={peer.platform} size={18} />
+                        </div>
                         <div>
                           <div className="connection-title">
                             <strong>{addedDevice?.name ?? peer.name}</strong>
@@ -2754,9 +3003,9 @@ function App() {
                     className={`connection-row ${layout.activeDeviceId === device.id ? "active" : ""}`}
                   >
                     <div className="connection-main">
-                      <span
-                        className={`device-badge ${deviceBadgeStatusClass(device)}`}
-                      />
+                      <div className={`connection-icon-box ${device.online ? "online" : ""} ${deviceBadgeStatusClass(device)}`}>
+                        <DeviceGlyph platform={device.platform} size={18} />
+                      </div>
                       <div>
                         <div className="connection-title">
                           <strong>{device.name}</strong>

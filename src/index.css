@@ -75,6 +75,13 @@ body {
   color-scheme: light;
 }
 
+:root[data-view='popover'],
+:root[data-view='popover'] body,
+:root[data-view='popover'] #root {
+  background: transparent !important;
+  overflow: hidden;
+}
+
 button,
 input,
 textarea,

@@ -1,7 +1,10 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import './index.css'
 import App from './App.tsx'
+import TrayPopover from './TrayPopover.tsx'
 
 const nonPassiveCapture = { capture: true, passive: false } as AddEventListenerOptions
 
@@ -45,8 +48,11 @@ function preventWebviewPageZoom() {
 
 preventWebviewPageZoom()
 
+const isPopoverWindow =
+  isTauri() && getCurrentWebviewWindow().label === 'tray-popover'
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    {isPopoverWindow ? <TrayPopover /> : <App />}
   </StrictMode>,
 )
