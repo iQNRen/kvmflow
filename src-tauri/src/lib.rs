@@ -31,6 +31,7 @@ mod rich_clipboard;
 mod clipboard_exchange;
 mod folder_transfer;
 mod transfer_jobs;
+mod transfers_cleanup;
 #[cfg(any(target_os = "windows", test))]
 mod drag_buffer;
 #[cfg(target_os = "windows")]
@@ -315,6 +316,10 @@ struct LayoutState {
     #[serde(default)]
     #[cfg_attr(not(any(target_os = "macos", test)), serde(skip))]
     airdrop_relay: AirdropRelaySetting,
+    /// Delete files from the KVMFlow Transfers folder after this many days;
+    /// 0 keeps them. One of 0, 1, 7 or 30.
+    #[serde(default)]
+    transfers_cleanup_days: transfers_cleanup::CleanupDays,
     /// Controller: locking this machine locks its online clients too.
     #[serde(default)]
     lock_sync: bool,
@@ -3656,6 +3661,7 @@ pub fn run() {
             spawn_lock_sync_watcher(app.handle().clone());
             #[cfg(target_os = "macos")]
             airdrop_relay::spawn(app.handle().clone());
+            transfers_cleanup::spawn(app.handle().clone());
             let silent_launch = launched_from_autostart();
             #[cfg(target_os = "macos")]
             {
@@ -5436,6 +5442,7 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         clipboard_on_demand: false,
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: default_file_transfer_enabled(),
+        transfers_cleanup_days: Default::default(),
         #[cfg(any(target_os = "macos", test))]
         airdrop_relay: Default::default(),
         lock_sync: false,
@@ -5489,6 +5496,7 @@ fn detect_fallback_layout() -> LayoutState {
         clipboard_on_demand: false,
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: default_file_transfer_enabled(),
+        transfers_cleanup_days: Default::default(),
         #[cfg(any(target_os = "macos", test))]
         airdrop_relay: Default::default(),
         lock_sync: false,
@@ -5805,6 +5813,7 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         clipboard_on_demand: false,
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: saved_layout.file_transfer_enabled,
+        transfers_cleanup_days: saved_layout.transfers_cleanup_days,
         #[cfg(any(target_os = "macos", test))]
         airdrop_relay: saved_layout.airdrop_relay,
         lock_sync: saved_layout.lock_sync,
@@ -10560,6 +10569,7 @@ mod tests {
             input_protection: Default::default(),
             #[cfg(any(target_os = "macos", test))]
             airdrop_relay: Default::default(),
+            transfers_cleanup_days: Default::default(),
             devices: vec![
                 Device {
                     pointer_speed: 1.0,

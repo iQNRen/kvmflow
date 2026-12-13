@@ -24,6 +24,7 @@ export const defaultLayout: LayoutState = {
   clipboardSync: false,
   fileTransferEnabled: true,
   airdropRelay: 'auto',
+  transfersCleanupDays: 0,
   language: 'cn',
   themeMode: 'system',
   updateChannel: 'stable',

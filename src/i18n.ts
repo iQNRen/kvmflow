@@ -138,6 +138,13 @@ export const TEXT = {
       airdropRelayAuto: "指针在对端时",
       airdropRelayAlways: "总是转发",
       airdropRelayNever: "不转发",
+      transfersCleanup: "自动清理",
+      transfersCleanupCopy:
+        "定期删除接收文件夹里超过期限的文件，避免越堆越多。只删除接收文件夹顶层的文件。",
+      transfersCleanupOff: "不清理",
+      transfersCleanupDay: "1 天",
+      transfersCleanupWeek: "7 天",
+      transfersCleanupMonth: "30 天",
       lockSync: "锁屏同步",
       lockSyncCopy:
         "本机锁屏时同步锁定客户端，解锁各自操作。",
@@ -397,6 +404,13 @@ export const TEXT = {
       airdropRelayAuto: "While pointer is remote",
       airdropRelayAlways: "Always",
       airdropRelayNever: "Never",
+      transfersCleanup: "Auto-clean",
+      transfersCleanupCopy:
+        "Delete files from the transfers folder once they are older than this, so they do not pile up. Only plain files at the top of the folder are removed.",
+      transfersCleanupOff: "Off",
+      transfersCleanupDay: "1 day",
+      transfersCleanupWeek: "7 days",
+      transfersCleanupMonth: "30 days",
       lockSync: "Lock sync",
       lockSyncCopy:
         "Lock clients with this computer; unlock each separately.",

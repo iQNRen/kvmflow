@@ -93,6 +93,7 @@ import type {
   Platform,
   Screen,
   ThemeMode,
+  TransfersCleanupDays,
   TransportPortMode,
   UpdateChannel,
 } from "./types";
@@ -1577,6 +1578,13 @@ function App() {
     }));
   }
 
+  function setTransfersCleanupDays(transfersCleanupDays: TransfersCleanupDays) {
+    updateLayout((layoutState) => ({
+      ...layoutState,
+      transfersCleanupDays,
+    }));
+  }
+
   function setAirdropRelay(airdropRelay: AirdropRelayMode) {
     updateLayout((layoutState) => ({
       ...layoutState,
@@ -3041,6 +3049,31 @@ function App() {
                           className={(layout.airdropRelay ?? "auto") === mode ? "active" : ""}
                           aria-pressed={(layout.airdropRelay ?? "auto") === mode}
                           onClick={() => setAirdropRelay(mode)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {layout.fileTransferEnabled ? (
+                  <div className="settings-control-row">
+                    <span>{ui.settings.transfersCleanup}<InfoTip label={ui.settings.transfersCleanup} text={ui.settings.transfersCleanupCopy} /></span>
+                    <div className="segmented-control" role="group" aria-label={ui.settings.transfersCleanup}>
+                      {(
+                        [
+                          [0, ui.settings.transfersCleanupOff],
+                          [1, ui.settings.transfersCleanupDay],
+                          [7, ui.settings.transfersCleanupWeek],
+                          [30, ui.settings.transfersCleanupMonth],
+                        ] as const
+                      ).map(([days, label]) => (
+                        <button
+                          key={days}
+                          type="button"
+                          className={(layout.transfersCleanupDays ?? 0) === days ? "active" : ""}
+                          aria-pressed={(layout.transfersCleanupDays ?? 0) === days}
+                          onClick={() => setTransfersCleanupDays(days)}
                         >
                           {label}
                         </button>

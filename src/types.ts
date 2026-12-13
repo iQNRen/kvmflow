@@ -85,6 +85,8 @@ export interface LayoutState {
   fileTransferEnabled: boolean
   /** Controller (macOS): forward files that land in Downloads to the remote. */
   airdropRelay?: AirdropRelayMode
+  /** Delete files from the KVMFlow Transfers folder after this many days; 0 keeps them. */
+  transfersCleanupDays?: TransfersCleanupDays
   /** Controller: locking this machine locks its online clients too. */
   lockSync?: boolean
   inputProtection?: InputProtection
@@ -102,6 +104,7 @@ export interface LayoutState {
 }
 
 export type AirdropRelayMode = 'auto' | 'always' | 'never'
+export type TransfersCleanupDays = 0 | 1 | 7 | 30
 
 export interface InputProtection {
   localOnly: boolean

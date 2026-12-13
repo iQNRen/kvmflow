@@ -10024,6 +10024,7 @@ mod tests {
             clipboard_on_demand: false,
             clipboard_paste_hotkey: crate::default_clipboard_paste_hotkey(),
             file_transfer_enabled: true,
+            transfers_cleanup_days: Default::default(),
             #[cfg(any(target_os = "macos", test))]
             airdrop_relay: Default::default(),
             language: "cn".into(),
