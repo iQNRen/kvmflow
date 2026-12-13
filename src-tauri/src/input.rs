@@ -10024,6 +10024,8 @@ mod tests {
             clipboard_on_demand: false,
             clipboard_paste_hotkey: crate::default_clipboard_paste_hotkey(),
             file_transfer_enabled: true,
+            #[cfg(any(target_os = "macos", test))]
+            airdrop_relay: Default::default(),
             language: "cn".into(),
             theme_mode: "system".into(),
             update_channel: crate::updates::UpdateChannel::Stable,

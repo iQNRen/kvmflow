@@ -83,6 +83,7 @@ import type {
   RuntimeStatus,
 } from "./runtime";
 import type {
+  AirdropRelayMode,
   AppLanguage,
   Device,
   LayoutState,
@@ -1576,6 +1577,13 @@ function App() {
     }));
   }
 
+  function setAirdropRelay(airdropRelay: AirdropRelayMode) {
+    updateLayout((layoutState) => ({
+      ...layoutState,
+      airdropRelay,
+    }));
+  }
+
   function setLockSync(lockSync: boolean) {
     updateLayout((layoutState) => ({ ...layoutState, lockSync }));
   }
@@ -3016,6 +3024,30 @@ function App() {
                     </button>
                   </div>
                 </div>
+                {machineRole === "server" && localPlatform.includes("mac") ? (
+                  <div className="settings-control-row">
+                    <span>{ui.settings.airdropRelay}<InfoTip label={ui.settings.airdropRelay} text={ui.settings.airdropRelayCopy} /></span>
+                    <div className="segmented-control" role="group" aria-label={ui.settings.airdropRelay}>
+                      {(
+                        [
+                          ["auto", ui.settings.airdropRelayAuto],
+                          ["always", ui.settings.airdropRelayAlways],
+                          ["never", ui.settings.airdropRelayNever],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={(layout.airdropRelay ?? "auto") === mode ? "active" : ""}
+                          aria-pressed={(layout.airdropRelay ?? "auto") === mode}
+                          onClick={() => setAirdropRelay(mode)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
                 {machineRole === "server" ? (
                   <div className="settings-control-row">
                     <span>{ui.settings.lockSync}<InfoTip label={ui.settings.lockSync} text={ui.settings.lockSyncCopy} /></span>

@@ -83,6 +83,8 @@ export interface LayoutState {
   clipboardOnDemand?: boolean
   clipboardPasteHotkey?: string
   fileTransferEnabled: boolean
+  /** Controller (macOS): forward files that land in Downloads to the remote. */
+  airdropRelay?: AirdropRelayMode
   /** Controller: locking this machine locks its online clients too. */
   lockSync?: boolean
   inputProtection?: InputProtection
@@ -98,6 +100,8 @@ export interface LayoutState {
   edgeSwitchHotkey: string
   screenSwitchHotkeys: ScreenSwitchHotkeys
 }
+
+export type AirdropRelayMode = 'auto' | 'always' | 'never'
 
 export interface InputProtection {
   localOnly: boolean

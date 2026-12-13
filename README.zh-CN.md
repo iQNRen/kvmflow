@@ -16,6 +16,7 @@ KVMFlow 是 [MyKVM](https://github.com/XxMinor/mykvm) v0.9.16 的独立分支，
 - **与 MyKVM 兼容。** 协议、默认端口、配对方式都不变，对端的 MyKVM 0.9.16 不需要任何改动。
 - **一条命令看清状况。** `kvmflow status` 说出应用是否在运行、权限是否放行、哪台电脑在线没就绪，以及下一步该做什么。
 - **只和本地网络打交道。** 局域网发现和 QUIC 传输只接受本机所在网段的地址，以及 KVMFlow 自己主动联系过的地址；其它来源直接丢弃，不回一个包。
+- **AirDrop 转投到 PC。** Mac 做主控时，AirDrop 到 Mac 的文件可以自动转发到对端电脑：默认只在指针停在远端设备上时转发，也可以设为总是转发或从不转发。文件留在 Mac 的 `Downloads`，对端放进自己的接收文件夹。
 
 ## 快速开始
 
@@ -90,6 +91,7 @@ KVMFlow 面向可信网络。
 - 设备之间用短配对码配对，客户端只接受已配对的主控端。
 - **只听本地网络。** 发现包、配对探测的回复和 QUIC 连接，只接受两类来源：本机某个网卡所在网段内的地址（回环地址也算），以及 KVMFlow 自己刚联系过的地址。后一类是为手动填 IP 的跨网段对端、或端口转发出来的对端留的：只要这台电脑先发起过，对方的回复就能进来。其它来源在解码之前就被丢弃，也不回应，端口扫描看不到这里有人。
 - 局域网发现是明文的。请勿把 UDP 47833 和 47834 暴露到公网或不可信网络。
+- **转发的是本机下载的文件。** AirDrop 转投只读取 `~/Downloads` 顶层的普通文件，隐藏文件、文件夹和启动前已存在的文件不处理。开启后，AirDrop 到这台 Mac 的内容也会到达对端电脑，请只在可信的局域网上使用。
 
 默认端口：UDP `47833`（发现）和 UDP `47834`（QUIC 传输）。
 
@@ -124,6 +126,7 @@ cd src-tauri && cargo check --workspace --all-targets && cargo test --lib
 | `src-tauri/src/quic_transport.rs` | 带证书绑定的加密 QUIC 传输 |
 | `src-tauri/src/local_net.rs` | 入站过滤：只读本地网段和自己联系过的地址发来的包 |
 | `src-tauri/src/status.rs` | `kvmflow status`：运行时写下的状态文件，和「下一步做什么」的判断 |
+| `src-tauri/src/airdrop_relay.rs` | AirDrop 转投：轮询 `~/Downloads`，把新到的文件转给对端（仅 macOS） |
 | `assets/brand/` | 图标源文件；`scripts/build-icons.sh` 从它们重新生成全部图标 |
 
 ## 许可证

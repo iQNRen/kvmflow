@@ -132,6 +132,12 @@ export const TEXT = {
       fileTransfer: "文件传输",
       fileTransferCopy:
         "拖放文件或文件夹到另一台设备。",
+      airdropRelay: "AirDrop 转投",
+      airdropRelayCopy:
+        "AirDrop 到这台 Mac 的文件自动转发到对端电脑。指针在对端时转发，文件留在 Downloads，对端放进其接收文件夹。",
+      airdropRelayAuto: "指针在对端时",
+      airdropRelayAlways: "总是转发",
+      airdropRelayNever: "不转发",
       lockSync: "锁屏同步",
       lockSyncCopy:
         "本机锁屏时同步锁定客户端，解锁各自操作。",
@@ -385,6 +391,12 @@ export const TEXT = {
       fileTransfer: "File Transfer",
       fileTransferCopy:
         "Drag files or folders to another device.",
+      airdropRelay: "AirDrop Relay",
+      airdropRelayCopy:
+        "Forward files AirDropped to this Mac to the other computer while the pointer is over it. The file stays in Downloads; the other computer puts it in its transfers folder.",
+      airdropRelayAuto: "While pointer is remote",
+      airdropRelayAlways: "Always",
+      airdropRelayNever: "Never",
       lockSync: "Lock sync",
       lockSyncCopy:
         "Lock clients with this computer; unlock each separately.",

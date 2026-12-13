@@ -23,6 +23,7 @@ export const defaultLayout: LayoutState = {
   pairedControllers: [],
   clipboardSync: false,
   fileTransferEnabled: true,
+  airdropRelay: 'auto',
   language: 'cn',
   themeMode: 'system',
   updateChannel: 'stable',

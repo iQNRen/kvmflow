@@ -22,6 +22,8 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+#[cfg(any(target_os = "macos", test))]
+mod airdrop_relay;
 mod clipboard;
 #[cfg(any(target_os = "windows", test))]
 mod shortcut_keys;
@@ -278,6 +280,13 @@ fn default_screen_switch_hotkey_down() -> String {
     "alt+down".into()
 }
 
+/// The AirDrop relay setting. Only a macOS controller watches Downloads, so
+/// elsewhere it is a value that is saved and restored but never read.
+#[cfg(any(target_os = "macos", test))]
+type AirdropRelaySetting = airdrop_relay::AirdropRelay;
+#[cfg(not(any(target_os = "macos", test)))]
+type AirdropRelaySetting = ();
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LayoutState {
@@ -302,6 +311,10 @@ struct LayoutState {
     clipboard_paste_hotkey: String,
     #[serde(default = "default_file_transfer_enabled")]
     file_transfer_enabled: bool,
+    /// Controller (macOS): send files that land in Downloads on to the remote.
+    #[serde(default)]
+    #[cfg_attr(not(any(target_os = "macos", test)), serde(skip))]
+    airdrop_relay: AirdropRelaySetting,
     /// Controller: locking this machine locks its online clients too.
     #[serde(default)]
     lock_sync: bool,
@@ -3641,6 +3654,8 @@ pub fn run() {
         .setup(|app| {
             let _ = APP_VERSION.set(app.config().version.clone().unwrap_or_else(|| app.package_info().version.to_string()));
             spawn_lock_sync_watcher(app.handle().clone());
+            #[cfg(target_os = "macos")]
+            airdrop_relay::spawn(app.handle().clone());
             let silent_launch = launched_from_autostart();
             #[cfg(target_os = "macos")]
             {
@@ -5421,6 +5436,8 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         clipboard_on_demand: false,
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: default_file_transfer_enabled(),
+        #[cfg(any(target_os = "macos", test))]
+        airdrop_relay: Default::default(),
         lock_sync: false,
         input_protection: Default::default(),
         language: default_language(),
@@ -5472,6 +5489,8 @@ fn detect_fallback_layout() -> LayoutState {
         clipboard_on_demand: false,
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: default_file_transfer_enabled(),
+        #[cfg(any(target_os = "macos", test))]
+        airdrop_relay: Default::default(),
         lock_sync: false,
         input_protection: Default::default(),
         language: default_language(),
@@ -5786,6 +5805,8 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         clipboard_on_demand: false,
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: saved_layout.file_transfer_enabled,
+        #[cfg(any(target_os = "macos", test))]
+        airdrop_relay: saved_layout.airdrop_relay,
         lock_sync: saved_layout.lock_sync,
         input_protection: InputProtection::default(),
         language: normalize_language(&saved_layout.language),
@@ -10533,10 +10554,12 @@ mod tests {
         assert_eq!(restored.input_protection, InputProtection::default());
     }
 
-    fn test_layout() -> LayoutState {
+    pub(crate) fn test_layout() -> LayoutState {
         LayoutState {
             lock_sync: false,
             input_protection: Default::default(),
+            #[cfg(any(target_os = "macos", test))]
+            airdrop_relay: Default::default(),
             devices: vec![
                 Device {
                     pointer_speed: 1.0,
