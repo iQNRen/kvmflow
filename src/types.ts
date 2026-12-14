@@ -48,11 +48,14 @@ export interface Screen {
   isPrimary: boolean
 }
 
+export type EdgeCrossingModifier = 'none' | 'alt' | 'control' | 'meta'
+
 export interface Device {
   id: string
   name: string
   platform: Platform
   host: string
+  macAddress?: string
   transportPort: number
   quicPort: number
   transportPublicKey: string
@@ -101,6 +104,14 @@ export interface LayoutState {
   modifierMap: ModifierMap
   edgeSwitchHotkey: string
   screenSwitchHotkeys: ScreenSwitchHotkeys
+  cursorLocked?: boolean
+  edgeCrossingDelayMs?: 0 | 120 | 240
+  edgeCrossingModifier?: EdgeCrossingModifier
+  forwardSystemShortcuts?: boolean
+  localOnlyHotkeys?: string[]
+  preventSleep?: boolean
+  edgeCornerDeadzonePx?: 0 | 20 | 40
+  autoPauseFullscreen?: boolean
 }
 
 export type AirdropRelayMode = 'auto' | 'always' | 'never'

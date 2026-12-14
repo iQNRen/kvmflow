@@ -1,6 +1,6 @@
 import { DeviceSettingsModal } from "./DeviceSettingsModal";
 import { formatUnknownError } from "./errors";
-import { HelpHeading, InfoTip } from "./InfoTip";
+import { InfoTip } from "./InfoTip";
 import {
   type CSSProperties,
   type FormEvent,
@@ -23,40 +23,52 @@ import {
   installAppUpdate,
   isAutostartEnabled,
   isPortableMode,
+  listReceivedTransfers,
   loadAppState,
   minimizeMainWindow,
   openLogDirectory,
-  openRepositoryUrl,
-  openUpstreamUrl,
+  openMacosPermissionSettings,
+  openSecondaryDisplayViewer,
+  openTransfersDirectory,
   openUpdateReleasePage,
+  pickFilesForTransfer,
   probeLanPeer,
   readDiagnosticInfo,
   readInputServiceStatus,
   readPerformanceSample,
   readRuntimeStatus,
+  readSecondaryDisplayStatus,
   relaunchApp,
   requestLanPairing,
+  requestScreenCapturePermission,
   resetPairing,
   restartAsAdmin,
   saveLayout,
   sendFilesToDevice,
+  sendSecureAttention,
   fetchClientLog,
   requestClientUpdate,
   setAutostart,
+  setCursorLocked,
   setHotkeyRecording,
   scanLanPeers,
   startRuntime,
+  startSecondaryDisplay,
   startWindowDrag,
   stopRuntime,
+  stopSecondaryDisplay,
+  switchToDevice,
   cancelFileTransfer,
   syncWindowChrome,
   toggleMaximizeMainWindow,
   uninstallInputService,
+  wakeDeviceWol,
   writeClipboardText,
 } from "./desktopApi";
 import type { AppUpdateInfo } from "./desktopApi";
 import { compareVersions } from "./versions";
-import { APP_VERSION, REPOSITORY_URL, UPSTREAM_URL } from "./constants";
+import { APP_VERSION } from "./constants";
+import { defaultLayout } from "./defaultLayout";
 import { TEXT } from "./i18n";
 import type { AppText } from "./i18n";
 import {
@@ -64,7 +76,9 @@ import {
   hotkeyFromKeyboardEvent,
   metaKeyLabelForPlatform,
 } from "./hotkeyInput";
+import { BrandMark } from "./BrandMark";
 import { DeviceGlyph } from "./DeviceGlyph";
+import { generateQrMatrix } from "./qrCode";
 import {
   autoArrangeLayout,
   flattenScreens,
@@ -83,12 +97,15 @@ import type {
   LanPeer,
   LanPeerScreen,
   PerformanceSample,
+  ReceivedTransferEntry,
   RuntimeStatus,
+  SecondaryDisplayStatus,
 } from "./runtime";
 import type {
   AirdropRelayMode,
   AppLanguage,
   Device,
+  EdgeCrossingModifier,
   LayoutState,
   MachineRole,
   ModifierMap,
@@ -124,12 +141,22 @@ const PLATFORM_LABELS = {
 const WORKSPACE_TABS = [
   { id: "layout" },
   { id: "devices" },
+  { id: "displays" },
+  { id: "transfers" },
   { id: "settings" },
 ] as const;
 
-type WorkspaceTab = (typeof WORKSPACE_TABS)[number]["id"];
+type DisplayPresetId = "1920x1200" | "2388x1668" | "1920x1080" | "1280x800";
+const DISPLAY_PRESETS: Record<DisplayPresetId, { width: number; height: number; labelCn: string; labelEn: string }> = {
+  "1920x1200": { width: 1920, height: 1200, labelCn: "1920×1200 · 16:10 平板", labelEn: "1920×1200 · 16:10 Tablet" },
+  "2388x1668": { width: 2388, height: 1668, labelCn: "2388×1668 · iPad Pro 11\"", labelEn: "2388×1668 · iPad Pro" },
+  "1920x1080": { width: 1920, height: 1080, labelCn: "1920×1080 · 全高清 16:9", labelEn: "1920×1080 · FHD 16:9" },
+  "1280x800": { width: 1280, height: 800, labelCn: "1280×800 · 流畅低带宽", labelEn: "1280×800 · Low Bandwidth" },
+};
 
-const CLIENT_TABS: WorkspaceTab[] = ["settings"];
+type WorkspaceTab = (typeof WORKSPACE_TABS)[number]["id"];
+type SettingsCategory = "general" | "input" | "shortcuts" | "network";
+
 const PERFORMANCE_SAMPLE_LIMIT = 32;
 const UPDATE_DISMISSED_VERSION_KEY = "kvmflow:update:dismissedVersion";
 type UpdateStatus =
@@ -248,6 +275,8 @@ function App() {
     null,
   );
   const [isDiagnosticPending, setIsDiagnosticPending] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [showModifierDetails, setShowModifierDetails] = useState(false);
   const [performanceSamples, setPerformanceSamples] = useState<
     PerformanceSample[]
   >([]);
@@ -267,12 +296,42 @@ function App() {
   const [capturingDirection, setCapturingDirection] = useState<
     "left" | "right" | "up" | "down" | null
   >(null);
+  const [capturingLocalHotkey, setCapturingLocalHotkey] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("layout");
+  const [settingsCategory, setSettingsCategory] =
+    useState<SettingsCategory>("general");
+  const [receivedTransfers, setReceivedTransfers] = useState<
+    ReceivedTransferEntry[]
+  >([]);
+  const [sentHistory, setSentHistory] = useState<
+    Array<{
+      transferId: string;
+      fileName: string;
+      targetName: string;
+      totalBytes: number;
+      error: string | null;
+      finishedAtMs: number;
+    }>
+  >([]);
+  const [transferTargetDeviceId, setTransferTargetDeviceId] =
+    useState<string>("");
+  const [isPickingTransferFiles, setIsPickingTransferFiles] = useState(false);
+  const [secondaryDisplay, setSecondaryDisplay] =
+    useState<SecondaryDisplayStatus | null>(null);
+  const [displayPreset, setDisplayPreset] =
+    useState<DisplayPresetId>("1920x1200");
+  const [displayHiDpi, setDisplayHiDpi] = useState(true);
+  const [displayFps, setDisplayFps] = useState<30 | 45 | 60>(45);
+  const [displayMirrorMain, setDisplayMirrorMain] = useState(false);
+  const [isDisplayBusy, setIsDisplayBusy] = useState(false);
+  const [remoteDisplayUrl, setRemoteDisplayUrl] = useState("");
+  const [qrCopied, setQrCopied] = useState(false);
   const [systemTheme, setSystemTheme] = useState<Exclude<ThemeMode, "system">>(
     () => getSystemTheme(),
   );
   const boardRef = useRef<HTMLDivElement | null>(null);
   const edgeSwitchHotkeyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const localHotkeyButtonRef = useRef<HTMLButtonElement | null>(null);
   const screenSwitchButtonRefs = useRef<
     Record<"left" | "right" | "up" | "down", HTMLButtonElement | null>
   >({ left: null, right: null, up: null, down: null });
@@ -370,6 +429,20 @@ function App() {
             }));
             // A finished (or failed) toast lingers briefly, then disappears.
             if (payload.done) {
+              setSentHistory((prev) => {
+                const rest = prev.filter((item) => item.transferId !== payload.transferId);
+                return [
+                  {
+                    transferId: payload.transferId,
+                    fileName: payload.fileName,
+                    targetName: payload.targetName,
+                    totalBytes: payload.totalBytes,
+                    error: payload.error,
+                    finishedAtMs: Date.now(),
+                  },
+                  ...rest,
+                ].slice(0, 20);
+              });
               const existing = removalTimers.get(payload.transferId);
               if (existing) {
                 clearTimeout(existing);
@@ -451,7 +524,13 @@ function App() {
             if (!active) {
               return;
             }
-            if (payload === "layout" || payload === "devices" || payload === "settings") {
+            if (
+              payload === "layout" ||
+              payload === "devices" ||
+              payload === "displays" ||
+              payload === "transfers" ||
+              payload === "settings"
+            ) {
               setActiveTab(payload);
             }
           },
@@ -705,11 +784,8 @@ function App() {
               .catch(() => {});
           }
 
-          // Surface a blocking condition. The inject stage holds the
-          // receiver-side reason keys/clicks get dropped (macOS Accessibility
-          // missing, or Secure Keyboard Entry on); it is otherwise never shown.
-          // Once per distinct reason: re-raising the modal on every poll
-          // locked the user out of the settings needed to fix it.
+          // Keep runtime capture/inject errors non-blocking during background polls
+          // and mode switches; the inline permission bar surfaces them calmly.
           const runtimeError = !nextRuntime.started
             ? null
             : nextRuntime.capture.state === "error"
@@ -717,12 +793,7 @@ function App() {
               : nextRuntime.inject.state === "error"
                 ? nextRuntime.inject.detail
                 : null;
-          if (runtimeError !== lastRuntimeError.current) {
-            lastRuntimeError.current = runtimeError;
-            if (runtimeError) {
-              setErrorMessage(runtimeError);
-            }
-          }
+          lastRuntimeError.current = runtimeError;
         })
         .catch(() => {
           // Keep the current UI state if a transient refresh fails.
@@ -787,6 +858,14 @@ function App() {
     () => getSharedEdgeSegments(screens),
     [screens],
   );
+  const displayQrMatrix = useMemo(() => {
+    if (!secondaryDisplay?.running || !secondaryDisplay.viewerUrl) return null;
+    try {
+      return generateQrMatrix(secondaryDisplay.viewerUrl);
+    } catch {
+      return null;
+    }
+  }, [secondaryDisplay]);
   const machineRole = layout?.machineRole ?? "unset";
   const language = layout?.language ?? "cn";
   const themeMode = layout?.themeMode ?? "system";
@@ -800,17 +879,8 @@ function App() {
   const latestVersionLabel = latestReleaseVersion;
   const hasActionableUpdate =
     Boolean(availableUpdate) && !isAvailableUpdateDismissed;
-  const visibleTabs = useMemo(
-    () =>
-      machineRole === "client"
-        ? WORKSPACE_TABS.filter((tab) => CLIENT_TABS.includes(tab.id))
-        : WORKSPACE_TABS,
-    [machineRole],
-  );
-  const currentTab: WorkspaceTab =
-    machineRole === "client" && !CLIENT_TABS.includes(activeTab)
-      ? "settings"
-      : activeTab;
+  const visibleTabs = WORKSPACE_TABS;
+  const currentTab: WorkspaceTab = activeTab;
   const localPlatform =
     runtime?.discovery.localPeer.platform.toLowerCase() ??
     navigator.platform.toLowerCase();
@@ -862,10 +932,15 @@ function App() {
     currentTab === "settings" &&
     Boolean(layout?.performanceMonitor) &&
     !hasBlockingOverlay;
+  const isMacOverlay =
+    isTauri() && !usesWindowsChrome && localPlatform.includes("mac");
   const chromeClassName = usesWindowsChrome
     ? "custom-chrome custom-chrome-windows"
-    : "";
-  const shellClassName = `app-shell ${chromeClassName} theme-${resolvedTheme}`;
+    : isMacOverlay
+      ? "macos-overlay-chrome"
+      : "";
+  const isLayoutActive = currentTab === "layout";
+  const shellClassName = `app-shell ${chromeClassName} ${isLayoutActive ? "layout-active" : ""} theme-${resolvedTheme}`;
 
   function renderWindowTitlebar() {
     if (!usesWindowsChrome) {
@@ -1340,21 +1415,30 @@ function App() {
     };
   }, [dragState]);
 
-  async function setRuntimeState(nextStarted: boolean) {
+  async function setRuntimeState(
+    nextStarted: boolean,
+    options?: { quiet?: boolean },
+  ) {
+    const quiet = Boolean(options?.quiet);
     setIsRuntimePending(true);
-    setErrorMessage(null);
+    if (!quiet) {
+      setErrorMessage(null);
+    }
 
     try {
       const nextRuntime = nextStarted
         ? await startRuntime()
         : await stopRuntime();
-      if (nextStarted && nextRuntime.capture.state === "error") {
-        setErrorMessage(nextRuntime.capture.detail);
-      } else if (nextStarted && nextRuntime.inject.state === "error") {
-        // On a client the capture stage is idle; the blocking reason (macOS
-        // Accessibility not granted, or Secure Keyboard Entry intercepting every
-        // key) lives in the inject stage, so surface that too.
-        setErrorMessage(nextRuntime.inject.detail);
+      const stageDetail =
+        nextRuntime.capture.state === "error"
+          ? nextRuntime.capture.detail
+          : nextRuntime.inject.state === "error"
+            ? nextRuntime.inject.detail
+            : null;
+      // Permission warnings live calmly in the header pill and Settings page
+      // instead of blocking the user with modal popups.
+      if (!quiet && nextStarted && stageDetail && !shouldOfferPermissionRelaunch(stageDetail)) {
+        setErrorMessage(stageDetail);
       }
       setSnapshot((current) =>
         current
@@ -1365,9 +1449,11 @@ function App() {
           : current,
       );
     } catch (error: unknown) {
-      setErrorMessage(
-        error instanceof Error ? error.message : ui.errors.updateRuntime,
-      );
+      if (!quiet) {
+        setErrorMessage(
+          error instanceof Error ? error.message : ui.errors.updateRuntime,
+        );
+      }
     } finally {
       setIsRuntimePending(false);
     }
@@ -1624,6 +1710,167 @@ function App() {
     updateLayout((layoutState) => ({ ...layoutState, lockSync }));
   }
 
+  function setEdgeCrossingDelayMs(edgeCrossingDelayMs: 0 | 120 | 240) {
+    updateLayout((layoutState) => ({ ...layoutState, edgeCrossingDelayMs }));
+  }
+
+  function setEdgeCrossingModifier(edgeCrossingModifier: EdgeCrossingModifier) {
+    updateLayout((layoutState) => ({ ...layoutState, edgeCrossingModifier }));
+  }
+
+  function setForwardSystemShortcuts(forwardSystemShortcuts: boolean) {
+    updateLayout((layoutState) => ({
+      ...layoutState,
+      forwardSystemShortcuts,
+    }));
+  }
+
+  function setPreventSleep(preventSleep: boolean) {
+    updateLayout((layoutState) => ({ ...layoutState, preventSleep }));
+  }
+
+  function setEdgeCornerDeadzonePx(edgeCornerDeadzonePx: 0 | 20 | 40) {
+    updateLayout((layoutState) => ({ ...layoutState, edgeCornerDeadzonePx }));
+  }
+
+  function setAutoPauseFullscreen(autoPauseFullscreen: boolean) {
+    updateLayout((layoutState) => ({ ...layoutState, autoPauseFullscreen }));
+  }
+
+  function addLocalOnlyHotkey(hotkey: string) {
+    const clean = hotkey.trim().toLowerCase().replace(/\s+/g, "");
+    if (!clean || clean === "disabled") return;
+    updateLayout((layoutState) => {
+      const existing = layoutState.localOnlyHotkeys ?? [];
+      if (existing.includes(clean)) return layoutState;
+      return {
+        ...layoutState,
+        localOnlyHotkeys: [...existing, clean].slice(0, 16),
+      };
+    });
+  }
+
+  function removeLocalOnlyHotkey(hotkey: string) {
+    updateLayout((layoutState) => ({
+      ...layoutState,
+      localOnlyHotkeys: (layoutState.localOnlyHotkeys ?? []).filter(
+        (item) => item !== hotkey,
+      ),
+    }));
+  }
+
+  function applyScenePreset(preset: "office" | "focus") {
+    updateLayout((layoutState) =>
+      preset === "office"
+        ? {
+            ...layoutState,
+            clipboardSync: true,
+            fileTransferEnabled: true,
+            airdropRelay: "auto",
+            edgeCrossingDelayMs: 0,
+          }
+        : {
+            ...layoutState,
+            clipboardSync: false,
+            fileTransferEnabled: false,
+            edgeCrossingDelayMs: 120,
+          },
+    );
+  }
+
+  async function refreshReceivedTransfers() {
+    try {
+      const items = await listReceivedTransfers();
+      setReceivedTransfers(items);
+    } catch {
+      // Best-effort listing
+    }
+  }
+
+  async function handleToggleCursorLock() {
+    if (!layout) return;
+    try {
+      const next = await setCursorLocked(!layout.cursorLocked);
+      if (next) setSnapshot(next);
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(error, language === "cn" ? "操作失败。" : "Operation failed."),
+      );
+    }
+  }
+
+  async function handleSwitchToDevice(deviceId: string) {
+    try {
+      await switchToDevice(deviceId);
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(error, language === "cn" ? "操作失败。" : "Operation failed."),
+      );
+    }
+  }
+
+  async function handleSendSecureAttention(deviceId: string) {
+    try {
+      await sendSecureAttention(deviceId);
+      setFileTransferMessage({
+        text:
+          language === "cn"
+            ? "已发送 Ctrl+Alt+Del 安全注意信号"
+            : "Sent Ctrl+Alt+Del secure attention signal",
+      });
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(error, language === "cn" ? "操作失败。" : "Operation failed."),
+      );
+    }
+  }
+
+  async function handleWakeDevice(device: Device) {
+    try {
+      const mac = await wakeDeviceWol(device.id, device.macAddress, device.host);
+      setFileTransferMessage({
+        text:
+          language === "cn"
+            ? `已向 ${device.name} (${mac}) 发送网络唤醒包`
+            : `Sent Wake-on-LAN packet to ${device.name} (${mac})`,
+      });
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(error, language === "cn" ? "操作失败。" : "Operation failed."),
+      );
+    }
+  }
+
+  async function handlePickAndSendFiles(pickFolders: boolean, deviceId?: string) {
+    const targetId =
+      deviceId ||
+      transferTargetDeviceId ||
+      serverFileTransferTargets[0]?.id ||
+      layout?.pairedControllers[0]?.id;
+    if (!targetId) {
+      setErrorMessage(
+        language === "cn"
+          ? "暂无可用的在线已配对设备。"
+          : "No online paired device is available for transfer.",
+      );
+      return;
+    }
+    setIsPickingTransferFiles(true);
+    try {
+      const paths = await pickFilesForTransfer(pickFolders);
+      if (paths.length === 0) return;
+      const summary = await sendFilesToDevice(targetId, paths);
+      setFileTransferMessage({ text: formatFileTransferSummary(summary, language) });
+      void refreshReceivedTransfers();
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(error, language === "cn" ? "操作失败。" : "Operation failed."),
+      );
+    } finally {
+      setIsPickingTransferFiles(false);
+    }
+  }
+
   function setModifierRemap(modifierRemap: boolean) {
     updateLayout((layoutState) => ({
       ...layoutState,
@@ -1776,11 +2023,139 @@ function App() {
     };
   }, [capturingDirection]);
 
+  const captureLocalOnlyHotkey = useEffectEvent((event: KeyboardEvent) => {
+    const hotkey = hotkeyFromKeyboardEvent(event, metaKeyLabel);
+    if (!hotkey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void setHotkeyRecording(false, hotkey).catch(() => {});
+    addLocalOnlyHotkey(hotkey);
+    setCapturingLocalHotkey(false);
+  });
+
   useEffect(() => {
-    const recording = isCapturingEdgeSwitchHotkey || capturingDirection !== null;
+    if (!capturingLocalHotkey) return;
+    const cancelIfOutside = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && localHotkeyButtonRef.current?.contains(target)) {
+        return;
+      }
+      setCapturingLocalHotkey(false);
+    };
+    const cancel = () => setCapturingLocalHotkey(false);
+    window.addEventListener("keydown", captureLocalOnlyHotkey, true);
+    document.addEventListener("pointerdown", cancelIfOutside, true);
+    document.addEventListener("focusin", cancelIfOutside, true);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("keydown", captureLocalOnlyHotkey, true);
+      document.removeEventListener("pointerdown", cancelIfOutside, true);
+      document.removeEventListener("focusin", cancelIfOutside, true);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [capturingLocalHotkey]);
+
+  useEffect(() => {
+    const recording =
+      isCapturingEdgeSwitchHotkey ||
+      capturingDirection !== null ||
+      capturingLocalHotkey;
     void setHotkeyRecording(recording).catch(() => {});
-    return () => { if (recording) void setHotkeyRecording(false).catch(() => {}); };
-  }, [isCapturingEdgeSwitchHotkey, capturingDirection]);
+    return () => {
+      if (recording) void setHotkeyRecording(false).catch(() => {});
+    };
+  }, [isCapturingEdgeSwitchHotkey, capturingDirection, capturingLocalHotkey]);
+
+  useEffect(() => {
+    if (activeTab !== "transfers") return;
+    let active = true;
+    listReceivedTransfers()
+      .then((items) => {
+        if (active) setReceivedTransfers(items);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== "displays") return;
+    let active = true;
+    const syncDisplay = () => {
+      readSecondaryDisplayStatus()
+        .then((next) => {
+          if (active) setSecondaryDisplay(next);
+        })
+        .catch(() => {});
+    };
+    syncDisplay();
+    const timer = window.setInterval(syncDisplay, 1500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeTab]);
+
+  async function handleToggleSecondaryDisplay() {
+    if (isDisplayBusy) return;
+    setIsDisplayBusy(true);
+    try {
+      if (secondaryDisplay?.running) {
+        const next = await stopSecondaryDisplay();
+        setSecondaryDisplay(next);
+      } else {
+        const preset = DISPLAY_PRESETS[displayPreset];
+        const next = await startSecondaryDisplay({
+          width: preset.width,
+          height: preset.height,
+          hiDpi: displayHiDpi,
+          targetFps: displayFps,
+          quality: 0.72,
+          mirrorMain: displayMirrorMain,
+          preferredPort: 0,
+        });
+        setSecondaryDisplay(next);
+      }
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(
+          error,
+          language === "cn" ? "启动无线副屏失败。" : "Failed to start secondary display.",
+        ),
+      );
+    } finally {
+      setIsDisplayBusy(false);
+    }
+  }
+
+  async function handleRequestScreenPermission() {
+    const granted = await requestScreenCapturePermission().catch(() => false);
+    const next = await readSecondaryDisplayStatus().catch(() => null);
+    if (next) setSecondaryDisplay(next);
+    if (!granted) {
+      void openMacosPermissionSettings("screen_recording").catch(() => {});
+    }
+  }
+
+  async function handleOpenViewerWindow(url: string, fullscreen: boolean) {
+    const target = url.trim();
+    if (!target) return;
+    try {
+      await openSecondaryDisplayViewer(
+        target,
+        language === "cn" ? "KVMFlow 无线副屏" : "KVMFlow Secondary Display",
+        fullscreen,
+      );
+    } catch (error) {
+      setErrorMessage(
+        formatUnknownError(
+          error,
+          language === "cn" ? "打开副屏窗口失败。" : "Failed to open display viewer.",
+        ),
+      );
+    }
+  }
 
   function setTransportPortMode(transportPortMode: TransportPortMode) {
     updateLayout((layoutState) => ({
@@ -1839,10 +2214,9 @@ function App() {
 
     setErrorMessage(null);
     await persistLayout(nextLayout);
-    setActiveTab(machineRole === "client" ? "settings" : "layout");
 
     if (machineRole === "client" && !runtime?.started) {
-      await setRuntimeState(true);
+      await setRuntimeState(true, { quiet: true });
     }
   }
 
@@ -2047,14 +2421,6 @@ function App() {
     });
   }
 
-  function openRepository() {
-    void openRepositoryUrl();
-  }
-
-  function openUpstream() {
-    void openUpstreamUrl();
-  }
-
   async function checkDesktopUpdate() {
     if (!isTauri()) {
       setUpdateStatus("current");
@@ -2162,39 +2528,101 @@ function App() {
 
   function renderErrorDialog(message: string) {
     const canRelaunch = shouldOfferPermissionRelaunch(message);
+    const wantsAccessibility =
+      message.includes("辅助功能") || message.includes("Accessibility");
+    const wantsInputMonitoring =
+      message.includes("输入监控") || message.includes("Input Monitoring");
+    const wantsScreenRecording =
+      message.includes("屏幕录制") ||
+      message.includes("Screen Recording") ||
+      message.includes("ScreenCapture");
 
     return (
       <div className="error-dialog-backdrop" role="presentation">
         <section className="error-dialog" role="alertdialog" aria-modal="true">
-          <button
-            type="button"
-            className="error-dialog-close"
-            onClick={() => setErrorMessage(null)}
-            aria-label={ui.errors.close}
-            title={ui.errors.close}
-          >
-            <WindowCloseIcon />
-          </button>
-          <h2>{ui.errors.title}</h2>
-          <p className="error-dialog-message">{message}</p>
-          {canRelaunch ? (
+          <div className="error-dialog-header">
+            <span className="error-dialog-badge" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 9v4" />
+                <path d="M12 17h.01" />
+                <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+              </svg>
+            </span>
+            <div className="error-dialog-body">
+              <h2>{ui.errors.title}</h2>
+              <p className="error-dialog-message">{message}</p>
+            </div>
+          </div>
+          <div className="error-dialog-actions">
+            {canRelaunch && localPlatform.includes("mac") ? (
+              <>
+                {wantsScreenRecording ? (
+                  <button
+                    type="button"
+                    className="secondary-button compact-button"
+                    onClick={() => void handleOpenMacosPermission("screen_recording")}
+                  >
+                    {language === "cn" ? "打开屏幕录制" : "Screen Recording"}
+                  </button>
+                ) : null}
+                {wantsAccessibility ? (
+                  <button
+                    type="button"
+                    className="secondary-button compact-button"
+                    onClick={() => void handleOpenMacosPermission("accessibility")}
+                  >
+                    {language === "cn" ? "打开辅助功能" : "Accessibility"}
+                  </button>
+                ) : null}
+                {wantsInputMonitoring ? (
+                  <button
+                    type="button"
+                    className="secondary-button compact-button"
+                    onClick={() => void handleOpenMacosPermission("input_monitoring")}
+                  >
+                    {language === "cn" ? "打开输入监控" : "Input Monitoring"}
+                  </button>
+                ) : null}
+              </>
+            ) : null}
             <button
               type="button"
-              className="error-dialog-action"
-              onClick={() => void handleRelaunchApp()}
-              disabled={isAppRelaunchPending}
+              className="secondary-button compact-button"
+              onClick={() => setErrorMessage(null)}
             >
-              <RestartIcon />
-              <span>
-                {isAppRelaunchPending
-                  ? ui.common.relaunching
-                  : ui.common.relaunch}
-              </span>
+              {ui.errors.close}
             </button>
-          ) : null}
+            {canRelaunch ? (
+              <button
+                type="button"
+                className="primary-button compact-button"
+                onClick={() => void handleRelaunchApp()}
+                disabled={isAppRelaunchPending}
+              >
+                <RestartIcon />
+                <span>
+                  {isAppRelaunchPending
+                    ? ui.common.relaunching
+                    : ui.common.relaunch}
+                </span>
+              </button>
+            ) : null}
+          </div>
         </section>
       </div>
     );
+  }
+
+  async function handleOpenMacosPermission(
+    target: "accessibility" | "input_monitoring" | "screen_recording",
+  ) {
+    try {
+      await openMacosPermissionSettings(target);
+    } catch (error: unknown) {
+      setErrorMessage(
+        error instanceof Error ? error.message : ui.errors.updateRuntime,
+      );
+    }
   }
 
   function renderInfoBanner(message: string) {
@@ -2382,7 +2810,14 @@ function App() {
               className="role-choice-card"
               onClick={() => void setMachineRole("server")}
             >
-              <span>Server</span>
+              <div className="role-choice-head">
+                <span className="role-choice-badge">
+                  <DeviceGlyph platform="macos" size={20} />
+                </span>
+                <span className="role-choice-tag">
+                  {language === "cn" ? "主控端" : "Controller"}
+                </span>
+              </div>
               <strong>{ui.onboarding.serverTitle}</strong>
               <p>{ui.onboarding.serverCopy}</p>
             </button>
@@ -2391,7 +2826,14 @@ function App() {
               className="role-choice-card"
               onClick={() => void setMachineRole("client")}
             >
-              <span>Client</span>
+              <div className="role-choice-head">
+                <span className="role-choice-badge">
+                  <DeviceGlyph platform="windows" size={20} />
+                </span>
+                <span className="role-choice-tag">
+                  {language === "cn" ? "受控端" : "Receiver"}
+                </span>
+              </div>
               <strong>{ui.onboarding.clientTitle}</strong>
               <p>{ui.onboarding.clientCopy}</p>
             </button>
@@ -2448,37 +2890,152 @@ function App() {
       return null;
     }
 
+    const canControl =
+      machineRole === "server" &&
+      Boolean(runtime?.started) &&
+      device.online &&
+      device.inputReady;
+    const isControlled = runtime?.activeTargetDeviceId === device.id;
+
     return (
-      <button type="button" className="secondary-button compact-button"
-        disabled={isPairingDevice || isSaving} onClick={() => setEditingDevice(device)}>
-        {language === "cn" ? "设置" : "Settings"}
-      </button>
+      <div className="inline-actions">
+        {machineRole === "server" && device.online && device.inputReady ? (
+          <button
+            type="button"
+            className={`${isControlled ? "primary-button" : "secondary-button"} compact-button`}
+            disabled={!canControl || isSaving}
+            onClick={() => void handleSwitchToDevice(device.id)}
+          >
+            {isControlled
+              ? language === "cn"
+                ? "切回本机"
+                : "Return"
+              : language === "cn"
+                ? "控制"
+                : "Control"}
+          </button>
+        ) : null}
+        {machineRole === "server" && device.online && fileTransferEnabled ? (
+          <button
+            type="button"
+            className="secondary-button compact-button"
+            disabled={isSaving}
+            onClick={() => {
+              setTransferTargetDeviceId(device.id);
+              setActiveTab("transfers");
+            }}
+          >
+            {language === "cn" ? "传文件" : "Send"}
+          </button>
+        ) : null}
+        {machineRole === "server" && device.online ? (
+          <button
+            type="button"
+            className="secondary-button compact-button"
+            disabled={!runtime?.started || isSaving}
+            onClick={() => void handleSendSecureAttention(device.id)}
+            title={
+              language === "cn"
+                ? "向该设备发送 Ctrl+Alt+Del 安全注意信号"
+                : "Send Ctrl+Alt+Del to this device"
+            }
+          >
+            Ctrl+Alt+Del
+          </button>
+        ) : null}
+        {machineRole === "server" && !device.online ? (
+          <button
+            type="button"
+            className="secondary-button compact-button"
+            disabled={isSaving}
+            onClick={() => void handleWakeDevice(device)}
+          >
+            {language === "cn" ? "唤醒" : "Wake"}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="secondary-button compact-button"
+          disabled={isPairingDevice || isSaving}
+          onClick={() => setEditingDevice(device)}
+        >
+          {language === "cn" ? "设置" : "Settings"}
+        </button>
+      </div>
     );
   }
+
+  const runtimePermissionDetail =
+    runtime.capture.state === "error"
+      ? runtime.capture.detail
+      : runtime.inject.state === "error"
+        ? runtime.inject.detail
+        : null;
+  const needsMacPermission =
+    Boolean(runtimePermissionDetail) &&
+    shouldOfferPermissionRelaunch(runtimePermissionDetail ?? "");
+  const isFocusPreset =
+    !layout.clipboardSync &&
+    !layout.fileTransferEnabled &&
+    (layout.edgeCrossingDelayMs ?? 0) >= 120;
+  const activeTransfersCount = Object.values(fileTransfers).filter(
+    (transfer) => !transfer.done && !transfer.error,
+  ).length;
+  const viewTitle =
+    currentTab === "layout"
+      ? ui.tabs.layout
+      : currentTab === "devices"
+        ? `${ui.tabs.devices} (${layout.devices.length})`
+        : currentTab === "displays"
+          ? language === "cn"
+            ? "无线副屏"
+            : "Wireless Display"
+          : currentTab === "transfers"
+            ? language === "cn"
+              ? "文件传输"
+              : "File Transfers"
+            : ui.tabs.settings;
 
   return (
     <main className={shellClassName}>
       {renderWindowTitlebar()}
-      <header className="app-header">
-        <div className="brand-lockup">
-          <BrandMark />
-          <div className="brand-copy">
-            <div className="brand-title-row">
+      <header className="app-header" data-tauri-drag-region>
+        <div className="brand-lockup" data-tauri-drag-region>
+          {!isMacOverlay ? <BrandMark /> : null}
+          <div className="brand-copy" data-tauri-drag-region>
+            <div className="brand-title-row" data-tauri-drag-region>
               <strong>KVMFlow</strong>
-              <span className={`header-live-pill ${runtime.started ? "live" : ""}`}>
-                {runtime.started
-                  ? language === "cn"
-                    ? "已就绪"
-                    : "Ready"
-                  : language === "cn"
-                    ? "已暂停"
-                    : "Paused"}
-              </span>
+              {needsMacPermission ? (
+                <button
+                  type="button"
+                  className="header-live-pill permission"
+                  onClick={() => {
+                    setSettingsCategory("network");
+                    setActiveTab("settings");
+                  }}
+                  title={runtimePermissionDetail ?? undefined}
+                >
+                  {language === "cn" ? "需系统授权 ›" : "Needs Permission ›"}
+                </button>
+              ) : (
+                <span className={`header-live-pill ${runtime.started ? "live" : ""}`}>
+                  {runtime.started
+                    ? language === "cn"
+                      ? "已就绪"
+                      : "Ready"
+                    : language === "cn"
+                      ? "已暂停"
+                      : "Paused"}
+                </span>
+              )}
               {hasActionableUpdate && availableUpdate ? (
                 <button
                   type="button"
                   className="brand-update-badge"
-                  onClick={() => setActiveTab("settings")}
+                  onClick={() => {
+                    setSettingsCategory("general");
+                    setActiveTab("settings");
+                  }}
                   title={`${ui.settings.updateAvailable}: v${availableUpdate.version}`}
                   aria-label={`${ui.settings.updateAvailable}: v${availableUpdate.version}`}
                 >
@@ -2489,22 +3046,14 @@ function App() {
           </div>
         </div>
 
-        <nav className="header-tabs" aria-label="KVMFlow sections">
-          {visibleTabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={currentTab === tab.id ? "active" : ""}
-              onClick={() => setActiveTab(tab.id)}
-            >
-              {tab.id === "devices"
-                ? `${ui.tabs[tab.id]} (${layout.devices.length})`
-                : ui.tabs[tab.id]}
-            </button>
-          ))}
-        </nav>
+        <div className="header-view-title" data-tauri-drag-region>
+          <span>{viewTitle}</span>
+        </div>
 
         <div className="header-actions">
+          <span className="header-role-label">
+            {language === "cn" ? "本机角色:" : "Role:"}
+          </span>
           <button
             type="button"
             className="header-role-pill"
@@ -2518,11 +3067,19 @@ function App() {
                 : "Click to switch Server / Client"
             }
           >
-            {roleLabel}
+            {machineRole === "server"
+              ? language === "cn"
+                ? "主控端 (Server)"
+                : "Server"
+              : machineRole === "client"
+                ? language === "cn"
+                  ? "受控端 (Client)"
+                  : "Client"
+                : roleLabel}
           </button>
           <button
             type="button"
-            className={`runtime-toggle-button ${runtime.started ? "running" : "stopped"} ${
+            className={`runtime-toggle-pill ${runtime.started ? "running" : "stopped"} ${
               isRuntimePending ? "pending" : ""
             }`}
             onClick={() => void setRuntimeState(!runtime.started)}
@@ -2543,10 +3100,127 @@ function App() {
             }
           >
             {runtime.started ? <StopIcon /> : <PlayIcon />}
+            <span>
+              {isRuntimePending
+                ? ui.common.pending
+                : runtime.started
+                  ? language === "cn"
+                    ? "暂停"
+                    : "Pause"
+                  : language === "cn"
+                    ? "启动"
+                    : "Start"}
+            </span>
           </button>
         </div>
       </header>
 
+      <div className="app-workspace-frame">
+        <aside className="app-sidebar" aria-label="KVMFlow Navigation">
+          <nav className="sidebar-nav" aria-label="KVMFlow sections">
+            {visibleTabs.map((tab) => {
+              const label =
+                tab.id === "displays"
+                  ? language === "cn"
+                    ? "无线副屏"
+                    : "Displays"
+                  : tab.id === "transfers"
+                    ? language === "cn"
+                      ? "文件传输"
+                      : "Transfers"
+                    : ui.tabs[tab.id];
+              const badge =
+                tab.id === "devices"
+                  ? layout.devices.length
+                  : tab.id === "displays" && secondaryDisplay?.running
+                    ? secondaryDisplay.viewerCount || 1
+                    : tab.id === "transfers" && activeTransfersCount > 0
+                      ? activeTransfersCount
+                      : null;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`sidebar-nav-item ${currentTab === tab.id ? "active" : ""}`}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  <span className="sidebar-nav-icon" aria-hidden="true">
+                    {tab.id === "layout" ? (
+                      <SidebarLayoutIcon />
+                    ) : tab.id === "devices" ? (
+                      <SidebarDevicesIcon />
+                    ) : tab.id === "displays" ? (
+                      <SidebarDisplayExtendIcon />
+                    ) : tab.id === "transfers" ? (
+                      <SidebarTransfersIcon />
+                    ) : (
+                      <SidebarSettingsIcon />
+                    )}
+                  </span>
+                  <span className="sidebar-nav-label">{label}</span>
+                  {badge !== null ? (
+                    <span className="sidebar-nav-badge">{badge}</span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="sidebar-quick-box">
+            {machineRole === "server" ? (
+              <>
+                <button
+                  type="button"
+                  className={`sidebar-lock-btn ${layout.cursorLocked ? "active" : ""}`}
+                  onClick={() => void handleToggleCursorLock()}
+                  title={
+                    language === "cn"
+                      ? "锁定后鼠标不会从边缘穿越到其他电脑"
+                      : "Keep cursor locked to local display"
+                  }
+                >
+                  <span>
+                    {layout.cursorLocked
+                      ? language === "cn"
+                        ? "已锁定本屏"
+                        : "Screen Locked"
+                      : language === "cn"
+                        ? "锁定在本屏"
+                        : "Lock to Screen"}
+                  </span>
+                  <span className="sidebar-lock-dot" aria-hidden="true" />
+                </button>
+                <div className="sidebar-preset-block">
+                  <span className="sidebar-preset-label">
+                    {language === "cn" ? "场景模式" : "Preset"}
+                  </span>
+                  <div className="segmented-control sidebar-preset-seg">
+                    <button
+                      type="button"
+                      className={!isFocusPreset ? "active" : ""}
+                      onClick={() => applyScenePreset("office")}
+                    >
+                      {language === "cn" ? "办公" : "Office"}
+                    </button>
+                    <button
+                      type="button"
+                      className={isFocusPreset ? "active" : ""}
+                      onClick={() => applyScenePreset("focus")}
+                    >
+                      {language === "cn" ? "专注" : "Focus"}
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : null}
+            <div className="sidebar-net-meta">
+              <span>UDP {runtime.discovery.port}</span>
+              <span>QUIC {runtime.discovery.localPeer.quicPort}</span>
+            </div>
+          </div>
+        </aside>
+
+        <div className="app-main-pane">
       {errorMessage ? renderErrorDialog(errorMessage) : null}
       {fileTransferMessage ? renderInfoBanner(fileTransferMessage.text) : null}
       {renderFileTransferToasts()}
@@ -2554,34 +3228,68 @@ function App() {
         ? renderInputServicePrompt(shownInputServiceAction)
         : null}
 
-      {machineRole === "server" && currentTab === "layout" ? (
+      {currentTab === "layout" ? (
         <section className="workspace-shell">
           <section className="layout-panel">
             <div className="layout-toolbar">
               <p className="layout-hint">
-                {language === "cn"
-                  ? "拖动显示器摆放到与实际桌面一致；高亮边线代表鼠标可跨屏通道。"
-                  : "Drag displays to match your desk; glowing edges mark active crossing paths."}
+                {machineRole === "client"
+                  ? language === "cn"
+                    ? "当前本机为受控端（Client），桌面排布由主控端统一管理。"
+                    : "This computer is a Client; display arrangement is managed by the Server."
+                  : layout.cursorLocked
+                    ? language === "cn"
+                      ? "当前已锁定光标在本机屏幕，暂停边缘跨屏穿越。"
+                      : "Cursor is locked to this screen; edge crossing paused."
+                    : language === "cn"
+                      ? "拖动显示器摆放到与实际桌面一致的位置；高亮边线代表鼠标可直接穿过的通道。"
+                      : "Drag displays to match your desk; glowing edges mark active crossing paths."}
               </p>
               <div className="toolbar-actions">
-                <button
-                  type="button"
-                  className="secondary-button compact-button"
-                  disabled={isSaving || screens.length < 2}
-                  onClick={() => void persistLayout(autoArrangeLayout(layout))}
-                >
-                  {language === "cn" ? "✨ 自动对齐" : "✨ Auto Align"}
-                </button>
-                <span className={`status-pill ${isSaving ? "saving" : ""}`}>
-                  {isSaving ? ui.common.saving : ui.common.synced}
-                </span>
-                <button
-                  type="button"
-                  className="primary-button compact-button"
-                  onClick={() => setActiveTab("devices")}
-                >
-                  {ui.layout.addDevice}
-                </button>
+                {isSaving ? (
+                  <span className="status-pill saving">{ui.common.saving}</span>
+                ) : null}
+                {machineRole === "server" ? (
+                  <>
+                    <div
+                      className="segmented-control"
+                      role="group"
+                      aria-label={language === "cn" ? "边缘穿越阻力" : "Edge dwell"}
+                      title={
+                        language === "cn"
+                          ? "边缘防误触延迟：防止鼠标滑过边缘误切换设备"
+                          : "Edge crossing dwell delay"
+                      }
+                    >
+                      {(
+                        [
+                          [0, language === "cn" ? "即时" : "0ms"],
+                          [120, "120ms"],
+                          [240, "240ms"],
+                        ] as const
+                      ).map(([ms, label]) => (
+                        <button
+                          key={ms}
+                          type="button"
+                          className={
+                            (layout.edgeCrossingDelayMs ?? 0) === ms ? "active" : ""
+                          }
+                          onClick={() => setEdgeCrossingDelayMs(ms)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-button compact-button"
+                      disabled={isSaving || screens.length < 2}
+                      onClick={() => void persistLayout(autoArrangeLayout(layout))}
+                    >
+                      {language === "cn" ? "✨ 自动对齐" : "✨ Auto Align"}
+                    </button>
+                  </>
+                ) : null}
               </div>
             </div>
 
@@ -2736,7 +3444,27 @@ function App() {
                 </button>
               </div>
             </div>
-            {tunedRemoteDevice ? (
+            {machineRole === "client" ? (
+              <div className="layout-device-bar layout-device-bar-empty">
+                <span>
+                  {layout.pairedControllers.length > 0
+                    ? `${ui.settings.pairedWith}: ${layout.pairedControllers
+                        .map((c) => c.name || c.ip || c.id)
+                        .join("、")}`
+                    : language === "cn"
+                      ? `受控端待命中 · 本机 IP ${runtime.discovery.localPeer.ip}（端口 ${runtime.discovery.port}），等待主控端发起配对`
+                      : `Client ready · ${runtime.discovery.localPeer.ip}:${runtime.discovery.port}, waiting for Server`}
+                </span>
+                <button
+                  type="button"
+                  className="secondary-button compact-button"
+                  disabled={isSaving}
+                  onClick={() => void setMachineRole("server")}
+                >
+                  {language === "cn" ? "切回主控端" : "Switch to Server"}
+                </button>
+              </div>
+            ) : tunedRemoteDevice ? (
               <div className="layout-device-bar">
                 <div className="layout-slider-item">
                   <div className="layout-slider-head">
@@ -2864,53 +3592,174 @@ function App() {
         </section>
       ) : null}
 
-      {machineRole === "server" && currentTab === "devices" ? (
-        <section className="page-panel">
-          <div className="connection-stack">
-            <section className="surface-card connection-add-card">
-              <div>
-                <HelpHeading label={ui.devices.addTitle} text={ui.devices.addCopy} />
+      {currentTab === "devices" ? (
+        <section className="page-panel" key="devices">
+          {machineRole === "client" ? (
+            <div className="settings-sections devices-sections">
+              <section className="settings-section">
+                <h3 className="settings-section-title">
+                  {language === "cn" ? "受控端状态" : "Client Status"}
+                </h3>
+                <div className="settings-group-card">
+                  <div className="settings-group-row">
+                    <div className="settings-row-label">
+                      <strong>
+                        {language === "cn"
+                          ? "正在等待主控端连接"
+                          : "Waiting for Server"}
+                      </strong>
+                      <span>
+                        {language === "cn"
+                          ? `本机地址 ${runtime.discovery.localPeer.ip} · UDP ${runtime.discovery.port} · QUIC ${runtime.discovery.localPeer.quicPort}`
+                          : `${runtime.discovery.localPeer.ip} · UDP ${runtime.discovery.port} · QUIC ${runtime.discovery.localPeer.quicPort}`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-button compact-button"
+                      disabled={isSaving}
+                      onClick={() => void setMachineRole("server")}
+                    >
+                      {language === "cn" ? "切回主控端" : "Switch to Server"}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h3 className="settings-section-title">
+                    {ui.settings.pairedWith}
+                  </h3>
+                  <span className="settings-disclosure-pill">
+                    {layout.pairedControllers.length}
+                  </span>
+                </div>
+                <div className="settings-group-card">
+                  {layout.pairedControllers.length === 0 ? (
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.notPaired}</strong>
+                        <span>
+                          {language === "cn"
+                            ? "在另一台主控端扫描或输入本机 IP 发起配对时，这里会弹出 6 位验证码。"
+                            : "Initiate pairing from your Server device to show the 6-digit code here."}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    layout.pairedControllers.map((controller) => (
+                      <div
+                        className="settings-group-row"
+                        key={controller.id}
+                      >
+                        <div className="connection-main">
+                          <div className="connection-icon-box online">
+                            <DeviceGlyph platform="unknown" size={18} />
+                          </div>
+                          <div className="device-row-text">
+                            <div className="connection-title">
+                              <strong>
+                                {controller.name || controller.ip || controller.id}
+                              </strong>
+                            </div>
+                            <p className="connection-meta">
+                              {controller.ip || controller.id}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="secondary-button compact-button danger-button"
+                          onClick={() => void handleResetPairing()}
+                        >
+                          {ui.settings.resetPairing}
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+          ) : (
+          <div className="settings-sections devices-sections">
+            <section className="settings-section">
+              <h3 className="settings-section-title">{ui.devices.addTitle}</h3>
+              <div className="settings-group-card">
+                <div className="settings-group-row">
+                  <div className="settings-row-label">
+                    <strong>{ui.devices.scanLan}</strong>
+                    <span>{ui.devices.addCopy}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button compact-button"
+                    onClick={() => void scanLan()}
+                    disabled={isScanningLan}
+                  >
+                    {isScanningLan ? ui.devices.scanning : ui.devices.scanLan}
+                  </button>
+                </div>
+
+                <div className="settings-group-block">
+                  <form
+                    className="devices-manual-form"
+                    onSubmit={handleAddManualDevice}
+                  >
+                    <input
+                      value={manualDeviceName}
+                      aria-label={ui.devices.deviceNamePlaceholder}
+                      onChange={(event) => setManualDeviceName(event.target.value)}
+                      placeholder={ui.devices.deviceNamePlaceholder}
+                    />
+                    <input
+                      value={manualDeviceHost}
+                      aria-label={ui.devices.hostPlaceholder}
+                      onChange={(event) => setManualDeviceHost(event.target.value)}
+                      placeholder={ui.devices.hostPlaceholder}
+                      title={ui.devices.hostHelp}
+                    />
+                    <button
+                      type="submit"
+                      className="primary-button compact-button"
+                      disabled={isAddingDevice || isPairingDevice}
+                    >
+                      {isAddingDevice || isPairingDevice
+                        ? ui.common.connecting
+                        : ui.common.add}
+                    </button>
+                  </form>
+                </div>
               </div>
-              <form
-                className="add-device-form"
-                onSubmit={handleAddManualDevice}
-              >
-                <input
-                  value={manualDeviceName}
-                  aria-label={ui.devices.deviceNamePlaceholder}
-                  onChange={(event) => setManualDeviceName(event.target.value)}
-                  placeholder={ui.devices.deviceNamePlaceholder}
-                />
-                <input
-                  value={manualDeviceHost}
-                  aria-label={ui.devices.hostPlaceholder}
-                  onChange={(event) => setManualDeviceHost(event.target.value)}
-                  placeholder={ui.devices.hostPlaceholder}
-                  title={ui.devices.hostHelp}
-                />
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => void scanLan()}
-                  disabled={isScanningLan}
-                >
-                  {isScanningLan ? ui.devices.scanning : ui.devices.scanLan}
-                </button>
-                <button
-                  type="submit"
-                  className="primary-button"
-                  disabled={isAddingDevice || isPairingDevice}
-                >
-                  {isAddingDevice || isPairingDevice
-                    ? ui.common.connecting
-                    : ui.common.add}
-                </button>
-              </form>
             </section>
 
-            <section className="surface-card connection-list-card">
-              <h2>{ui.devices.listTitle}</h2>
-              <div className="connection-list">
+            <section className="settings-section">
+              <div className="settings-section-head">
+                <h3 className="settings-section-title">
+                  {ui.devices.listTitle}
+                </h3>
+                <span className="settings-disclosure-pill">
+                  {lanPeers.length + addedOnlyDevices.length}
+                </span>
+              </div>
+              <div className="settings-group-card">
+                {lanPeers.length === 0 && addedOnlyDevices.length === 0 ? (
+                  <div className="settings-group-row">
+                    <div className="settings-row-label">
+                      <strong>
+                        {language === "cn"
+                          ? "暂未发现其他局域网设备"
+                          : "No other LAN devices discovered yet"}
+                      </strong>
+                      <span>
+                        {language === "cn"
+                          ? "请在另一台电脑打开 KVMFlow / MyKVM，或点击上方「扫描局域网」/ 手动输入 IP 添加。"
+                          : "Open KVMFlow / MyKVM on another computer, or scan / add by IP above."}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+
                 {lanPeers.map((peer) => {
                   const addedDevice = findPeerDevice(layout, peer);
                   const screenCount =
@@ -2927,19 +3776,35 @@ function App() {
                   return (
                     <article
                       key={`peer-${peer.id}`}
-                      className={`connection-row ${addedDevice?.id === layout.activeDeviceId ? "active" : ""}`}
+                      className={`settings-group-row device-group-row ${
+                        addedDevice?.id === layout.activeDeviceId ? "active" : ""
+                      }`}
                     >
                       <div className="connection-main">
                         <div className="connection-icon-box online">
                           <DeviceGlyph platform={peer.platform} size={18} />
                         </div>
-                        <div>
+                        <div className="device-row-text">
                           <div className="connection-title">
                             <strong>{addedDevice?.name ?? peer.name}</strong>
                             <div className="connection-tags">
                               <span className="tag-pill tag-pill-lan">
                                 {ui.devices.lan}
                               </span>
+                              {(addedDevice ? runtime.peerRtts?.[addedDevice.id] : runtime.peerRtts?.[peer.id]) != null ? (
+                                <span className="tag-pill tag-pill-rtt">
+                                  {addedDevice
+                                    ? runtime.peerRtts?.[addedDevice.id]
+                                    : runtime.peerRtts?.[peer.id]}{" "}
+                                  ms
+                                </span>
+                              ) : null}
+                              {addedDevice &&
+                              runtime.activeTargetDeviceId === addedDevice.id ? (
+                                <span className="tag-pill tag-pill-controlling">
+                                  {language === "cn" ? "控制中" : "Active"}
+                                </span>
+                              ) : null}
                               {addedDevice?.upgrading ? (
                                 <span className="tag-pill tag-pill-upgrading">
                                   {ui.common.upgrading}
@@ -2971,7 +3836,9 @@ function App() {
                           <button
                             type="button"
                             className="primary-button compact-button"
-                            onClick={() => void handleRequestClientUpdate(addedDevice.id)}
+                            onClick={() =>
+                              void handleRequestClientUpdate(addedDevice.id)
+                            }
                           >
                             {ui.settings.updateClient}
                           </button>
@@ -2981,9 +3848,11 @@ function App() {
                         ) : (
                           <button
                             type="button"
-                            className="secondary-button compact-button"
+                            className="primary-button compact-button"
                             onClick={() => handleAddPeer(peer)}
-                            disabled={peer.screens.length === 0 || isPairingDevice}
+                            disabled={
+                              peer.screens.length === 0 || isPairingDevice
+                            }
                           >
                             {peer.screens.length === 0
                               ? ui.devices.noScreens
@@ -3000,13 +3869,19 @@ function App() {
                 {addedOnlyDevices.map((device) => (
                   <article
                     key={`device-${device.id}`}
-                    className={`connection-row ${layout.activeDeviceId === device.id ? "active" : ""}`}
+                    className={`settings-group-row device-group-row ${
+                      layout.activeDeviceId === device.id ? "active" : ""
+                    }`}
                   >
                     <div className="connection-main">
-                      <div className={`connection-icon-box ${device.online ? "online" : ""} ${deviceBadgeStatusClass(device)}`}>
+                      <div
+                        className={`connection-icon-box ${
+                          device.online ? "online" : ""
+                        } ${deviceBadgeStatusClass(device)}`}
+                      >
                         <DeviceGlyph platform={device.platform} size={18} />
                       </div>
-                      <div>
+                      <div className="device-row-text">
                         <div className="connection-title">
                           <strong>{device.name}</strong>
                           <div className="connection-tags">
@@ -3015,6 +3890,16 @@ function App() {
                             >
                               {deviceSourceLabel(device, language)}
                             </span>
+                            {runtime.peerRtts?.[device.id] != null ? (
+                              <span className="tag-pill tag-pill-rtt">
+                                {runtime.peerRtts[device.id]} ms
+                              </span>
+                            ) : null}
+                            {runtime.activeTargetDeviceId === device.id ? (
+                              <span className="tag-pill tag-pill-controlling">
+                                {language === "cn" ? "控制中" : "Active"}
+                              </span>
+                            ) : null}
                             {device.upgrading ? (
                               <span className="tag-pill tag-pill-upgrading">
                                 {ui.common.upgrading}
@@ -3044,699 +3929,1980 @@ function App() {
               </div>
             </section>
           </div>
+          )}
         </section>
       ) : null}
 
-      {currentTab === "settings" ? (
-        <section className="page-panel">
-          <div className="settings-layout">
-            <div className="settings-column">
-              <section className="surface-card settings-card">
-                <h2>{ui.settings.roleTitle}</h2>
-                <div className="role-switcher">
-                  <button
-                    type="button"
-                    className={machineRole === "server" ? "active" : ""}
-                    onClick={() => void setMachineRole("server")}
-                  >
-                    {ui.roles.server}
-                  </button>
-                  <button
-                    type="button"
-                    className={machineRole === "client" ? "active" : ""}
-                    onClick={() => void setMachineRole("client")}
-                  >
-                    {ui.roles.client}
-                  </button>
+      {currentTab === "displays" ? (
+        <section className="page-panel" key="displays">
+          <div className="settings-sections displays-workspace">
+            <div className="displays-grid">
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h3 className="settings-section-title">
+                    {language === "cn"
+                      ? "无线扩展副屏（iPad / 安卓平板 / 手机免安装扫码）"
+                      : "Wireless Secondary Display Host"}
+                  </h3>
+                  <span className="settings-disclosure-pill">
+                    {secondaryDisplay?.running
+                      ? `${secondaryDisplay.width}×${secondaryDisplay.height} · ${secondaryDisplay.targetFps}fps`
+                      : language === "cn"
+                        ? "未开启"
+                        : "Off"}
+                  </span>
                 </div>
-              </section>
-
-              <section className="surface-card settings-card">
-                <h2>{ui.settings.transport}</h2>
-                <div className="settings-control-row">
-                  <span>{ui.settings.portMode}<InfoTip label={ui.settings.portMode} text={ui.settings.transportCopy} /></span>
-                  <div className="segmented-control">
-                    {(["auto", "fixed"] as TransportPortMode[]).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        className={
-                          layout.transportPortMode === mode ? "active" : ""
-                        }
-                        onClick={() => setTransportPortMode(mode)}
-                      >
-                        {mode === "auto"
-                          ? ui.settings.autoPort
-                          : ui.settings.fixedPort}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="settings-control-row">
-                  <span>{ui.settings.portValue}<InfoTip label={ui.settings.portValue} text={ui.settings.portHelp} /></span>
-                  <input
-                    className="settings-number-input"
-                    type="number"
-                    min="1024"
-                    max="65535"
-                    // Commit on blur/Enter: saving per keystroke clamped
-                    // and rebound the network on every half-typed port.
-                    key={layout.transportPort}
-                    defaultValue={layout.transportPort}
-                    placeholder={ui.settings.portPlaceholder}
-                    onBlur={(event) => {
-                      const raw = event.target.value.trim();
-                      const port =
-                        raw === "" ? layout.transportPort : normalizePort(Number(raw));
-                      event.target.value = String(port);
-                      if (port !== layout.transportPort) {
-                        setTransportPort(port);
-                      }
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.currentTarget.blur();
-                      }
-                    }}
-                  />
-                </div>
-              </section>
-
-              <section className="surface-card settings-card">
-                <h2>{ui.settings.appearanceTitle}</h2>
-                <div className="settings-control-row">
-                  <span>{ui.settings.language}</span>
-                  <div className="segmented-control">
-                    <button
-                      type="button"
-                      className={language === "cn" ? "active" : ""}
-                      onClick={() => setLanguage("cn")}
-                    >
-                      {ui.settings.simplifiedChinese}
-                    </button>
-                    <button
-                      type="button"
-                      className={language === "en" ? "active" : ""}
-                      onClick={() => setLanguage("en")}
-                    >
-                      {ui.settings.english}
-                    </button>
-                  </div>
-                </div>
-                <div className="settings-control-row">
-                  <span>{ui.settings.theme}</span>
-                  <div className="segmented-control">
-                    {(["system", "dark", "light"] as ThemeMode[]).map(
-                      (mode) => (
+                <div className="settings-group-card">
+                  {secondaryDisplay?.supported && !secondaryDisplay.permissionGranted ? (
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn"
+                            ? "需要 macOS「屏幕录制」权限"
+                            : "macOS Screen Recording Permission Needed"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "首次使用无线副屏需授权 Screen Recording，否则无法捕获扩展屏画面。"
+                            : "Grant Screen Recording in System Settings to stream extended screens."}
+                        </span>
+                      </div>
+                      <div className="inline-actions">
                         <button
-                          key={mode}
                           type="button"
-                          className={themeMode === mode ? "active" : ""}
-                          onClick={() => setThemeMode(mode)}
+                          className="primary-button compact-button"
+                          onClick={() => void handleRequestScreenPermission()}
                         >
-                          {mode === "system"
-                            ? ui.settings.system
-                            : mode === "dark"
-                              ? ui.settings.dark
-                              : ui.settings.light}
+                          {language === "cn" ? "去授权" : "Grant Access"}
                         </button>
-                      ),
-                    )}
-                  </div>
-                </div>
-                <div className="settings-control-row">
-                  <span>{ui.settings.autostart}</span>
-                  <div className="segmented-control">
-                    <button
-                      type="button"
-                      className={autostartEnabled ? "active" : ""}
-                      onClick={() => void handleSetAutostart(true)}
-                    >
-                      {ui.settings.autostartOn}
-                    </button>
-                    <button
-                      type="button"
-                      className={!autostartEnabled ? "active" : ""}
-                      onClick={() => void handleSetAutostart(false)}
-                    >
-                      {ui.settings.autostartOff}
-                    </button>
-                  </div>
-                </div>
-                {machineRole === "server" ? (
-                  <>
-                    <div className="settings-control-row">
-                      <span>{ui.settings.edgeSwitchHotkey}</span>
-                      <button
-                        type="button"
-                        ref={edgeSwitchHotkeyButtonRef}
-                        className={`hotkey-recorder-button ${
-                          isCapturingEdgeSwitchHotkey ? "recording" : ""
-                        }`}
-                        aria-pressed={isCapturingEdgeSwitchHotkey}
-                        onClick={() =>
-                          setIsCapturingEdgeSwitchHotkey(
-                            (recording) => !recording,
-                          )
-                        }
-                      >
-                        {isCapturingEdgeSwitchHotkey
-                          ? ui.settings.edgeSwitchHotkeyRecording
-                          : renderHotkeyTags(
-                              formatEdgeSwitchHotkeyForDisplay(
-                                layout.edgeSwitchHotkey,
-                                metaKeyLabel,
-                              ),
-                              localPlatform,
-                            )}
-                      </button>
-                    </div>
-                    <div className="settings-control-row">
-                      <span>{ui.settings.screenSwitchTitle}<InfoTip label={ui.settings.screenSwitchTitle} text={ui.settings.screenSwitchCopy} /></span>
-                      <div className="screen-switch-hotkeys">
-                        {(["left", "right", "up", "down"] as const).map(
-                          (dir) => (
-                            <button
-                              key={dir}
-                              type="button"
-                              ref={(el) => {
-                                screenSwitchButtonRefs.current[dir] = el;
-                              }}
-                              className={`hotkey-recorder-button ${
-                                capturingDirection === dir ? "recording" : ""
-                              }`}
-                              aria-pressed={capturingDirection === dir}
-                              onClick={() =>
-                                setCapturingDirection((current) =>
-                                  current === dir ? null : dir,
-                                )
-                              }
-                            >
-                              {capturingDirection === dir
-                                ? ui.settings.screenSwitchRecording
-                                : renderHotkeyTags(
-                                    formatEdgeSwitchHotkeyForDisplay(
-                                      layout.screenSwitchHotkeys[dir],
-                                      metaKeyLabel,
-                                    ),
-                                    localPlatform,
-                                  )}
-                            </button>
-                          ),
-                        )}
                       </div>
                     </div>
-                  </>
-                ) : null}
-                <div className="settings-control-row">
-                  <span>{ui.settings.clipboard}<InfoTip label={ui.settings.clipboard} text={ui.settings.clipboardCopy} /></span>
-                  <div className="segmented-control" role="group" aria-label={ui.settings.clipboard}>
-                    <button type="button" className={layout.clipboardSync ? "active" : ""}
-                      aria-pressed={layout.clipboardSync} onClick={() => setClipboardSync(true)}>
-                      {ui.settings.autostartOn}
-                    </button>
-                    <button type="button" className={!layout.clipboardSync ? "active" : ""}
-                      aria-pressed={!layout.clipboardSync} onClick={() => setClipboardSync(false)}>
-                      {ui.settings.autostartOff}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="settings-control-row">
-                  <span>{ui.settings.fileTransfer}<InfoTip label={ui.settings.fileTransfer} text={ui.settings.fileTransferCopy} /></span>
-                  <div className="segmented-control">
-                    <button
-                      type="button"
-                      className={layout.fileTransferEnabled ? "active" : ""}
-                      onClick={() => setFileTransferEnabled(true)}
-                    >
-                      {ui.common.enabled}
-                    </button>
-                    <button
-                      type="button"
-                      className={!layout.fileTransferEnabled ? "active" : ""}
-                      onClick={() => setFileTransferEnabled(false)}
-                    >
-                      {ui.common.disabled}
-                    </button>
-                  </div>
-                </div>
-                {machineRole === "server" && localPlatform.includes("mac") ? (
-                  <div className="settings-control-row">
-                    <span>{ui.settings.airdropRelay}<InfoTip label={ui.settings.airdropRelay} text={ui.settings.airdropRelayCopy} /></span>
-                    <div className="segmented-control" role="group" aria-label={ui.settings.airdropRelay}>
-                      {(
-                        [
-                          ["auto", ui.settings.airdropRelayAuto],
-                          ["always", ui.settings.airdropRelayAlways],
-                          ["never", ui.settings.airdropRelayNever],
-                        ] as const
-                      ).map(([mode, label]) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          className={(layout.airdropRelay ?? "auto") === mode ? "active" : ""}
-                          aria-pressed={(layout.airdropRelay ?? "auto") === mode}
-                          onClick={() => setAirdropRelay(mode)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-                {layout.fileTransferEnabled ? (
-                  <div className="settings-control-row">
-                    <span>{ui.settings.transfersCleanup}<InfoTip label={ui.settings.transfersCleanup} text={ui.settings.transfersCleanupCopy} /></span>
-                    <div className="segmented-control" role="group" aria-label={ui.settings.transfersCleanup}>
-                      {(
-                        [
-                          [0, ui.settings.transfersCleanupOff],
-                          [1, ui.settings.transfersCleanupDay],
-                          [7, ui.settings.transfersCleanupWeek],
-                          [30, ui.settings.transfersCleanupMonth],
-                        ] as const
-                      ).map(([days, label]) => (
-                        <button
-                          key={days}
-                          type="button"
-                          className={(layout.transfersCleanupDays ?? 0) === days ? "active" : ""}
-                          aria-pressed={(layout.transfersCleanupDays ?? 0) === days}
-                          onClick={() => setTransfersCleanupDays(days)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-                {machineRole === "server" ? (
-                  <div className="settings-control-row">
-                    <span>{ui.settings.lockSync}<InfoTip label={ui.settings.lockSync} text={ui.settings.lockSyncCopy} /></span>
-                    <div className="segmented-control">
-                      <button
-                        type="button"
-                        className={layout.lockSync ? "active" : ""}
-                        onClick={() => setLockSync(true)}
-                      >
-                        {ui.common.enabled}
-                      </button>
-                      <button
-                        type="button"
-                        className={!layout.lockSync ? "active" : ""}
-                        onClick={() => setLockSync(false)}
-                      >
-                        {ui.common.disabled}
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
-                {machineRole === "client" ? (
-                  <div className="settings-control-row paired-controller-row">
-                    <span className="paired-controller-label">
-                      {layout.pairedControllers.length > 0
-                        ? `${ui.settings.pairedWith}: ${layout.pairedControllers
-                            .map(
-                              (controller) =>
-                                controller.name ||
-                                controller.ip ||
-                                controller.id,
-                            )
-                            .join("、")}`
-                        : ui.settings.notPaired}
-                    </span>
-                    <button
-                      type="button"
-                      className="secondary-button compact-button danger-button"
-                      disabled={layout.pairedControllers.length === 0}
-                      onClick={() => void handleResetPairing()}
-                    >
-                      {ui.settings.resetPairing}
-                    </button>
-                  </div>
-                ) : null}
-              </section>
-
-              <section className="surface-card modifier-card">
-                <div className="card-title-row">
-                  <HelpHeading label={ui.settings.modifierTitle} text={ui.settings.modifierCopy} />
-                  <button
-                    type="button"
-                    className={`switch-button ${layout.modifierRemap ? "active" : ""}`}
-                    onClick={() => setModifierRemap(!layout.modifierRemap)}
-                  >
-                    {layout.modifierRemap
-                      ? ui.common.enabled
-                      : ui.common.disabled}
-                  </button>
-                </div>
-                {(
-                  [
-                    ["control", ui.settings.modifierRowControl],
-                    ["alt", ui.settings.modifierRowAlt],
-                    ["meta", ui.settings.modifierRowMeta],
-                  ] as [keyof ModifierMap, string][]
-                ).map(([rowKey, rowLabel]) => (
-                  <div className="settings-control-row" key={rowKey}>
-                    <span>{rowLabel}</span>
-                    <div className="segmented-control">
-                      {(
-                        ["control", "alt", "meta", "same"] as ModifierTarget[]
-                      ).map((target) => (
-                        <button
-                          key={target}
-                          type="button"
-                          disabled={!layout.modifierRemap}
-                          className={
-                            layout.modifierMap[rowKey] === target ? "active" : ""
-                          }
-                          onClick={() => setModifierMapTarget(rowKey, target)}
-                        >
-                          {ui.settings.modifierTargets[target]}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </section>
-            </div>
-
-            <div className="settings-column">
-              <section className="surface-card settings-card local-info-card">
-                <h2>{ui.settings.localInfo}</h2>
-                <dl className="network-meta compact-meta">
-                  <div>
-                    <dt>{ui.settings.name}</dt>
-                    <dd>{runtime.discovery.localPeer.name}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.address}</dt>
-                    <dd>{runtime.discovery.localPeer.ip}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.ports}</dt>
-                    <dd>
-                      UDP {runtime.discovery.port} · QUIC{" "}
-                      {runtime.discovery.localPeer.quicPort}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.activeDevice}</dt>
-                    <dd>{activeDevice?.name ?? ui.common.none}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.privilege}<InfoTip label={ui.settings.privilege} text={ui.settings.privilegeCopy} /></dt>
-                    <dd>
-                      {runtime.privilege.isElevated
-                        ? ui.settings.adminPrivilege
-                        : ui.settings.standardPrivilege}
-                    </dd>
-                  </div>
-                  {usesWindowsChrome && machineRole === "client" ? (
-                    <div>
-                      <dt>{ui.settings.inputServiceTitle}</dt>
-                      <dd>
-                        {inputServiceStatusLabel}
-                      </dd>
-                    </div>
                   ) : null}
-                </dl>
-                {runtime.privilege.canElevate ||
-                canManageInputService ? (
-                  <div className="inline-actions">
-                    {runtime.privilege.canElevate ? (
+
+                  <div className="settings-group-row">
+                    <div className="settings-row-label">
+                      <strong>
+                        {language === "cn" ? "投屏模式" : "Display Mode"}
+                      </strong>
+                      <span>
+                        {language === "cn"
+                          ? "虚拟扩展屏会在本机新增一块独立桌面（可拖窗口过去）；镜像主屏适合手机远程遥控。"
+                          : "Virtual Display creates an extra extended screen; Mirror shares main screen."}
+                      </span>
+                    </div>
+                    <div className="segmented-control">
                       <button
                         type="button"
-                        className="primary-button compact-button"
-                        onClick={() => void handleRestartAsAdmin()}
-                        disabled={isAdminRestartPending}
+                        disabled={Boolean(secondaryDisplay?.running)}
+                        className={!displayMirrorMain ? "active" : ""}
+                        onClick={() => setDisplayMirrorMain(false)}
                       >
-                        {isAdminRestartPending
-                          ? ui.settings.adminRestarting
-                          : ui.settings.restartAsAdmin}
+                        {language === "cn" ? "虚拟扩展屏" : "Extend"}
                       </button>
-                    ) : null}
-                    {canManageInputService ? (
                       <button
                         type="button"
-                        className="primary-button compact-button"
-                        onClick={() => setInputServiceAction("install")}
-                        disabled={isInputServicePending}
+                        disabled={Boolean(secondaryDisplay?.running)}
+                        className={displayMirrorMain ? "active" : ""}
+                        onClick={() => setDisplayMirrorMain(true)}
                       >
-                        {isInputServicePending
-                          ? ui.common.pending
-                          : inputServiceInstalled
-                            ? ui.settings.reinstallInputService
-                            : ui.settings.installInputService}
+                        {language === "cn" ? "镜像主屏" : "Mirror"}
                       </button>
+                    </div>
+                  </div>
+
+                  {!displayMirrorMain ? (
+                    <>
+                      <div className="settings-group-row">
+                        <div className="settings-row-label">
+                          <strong>
+                            {language === "cn" ? "分辨率比例" : "Resolution Preset"}
+                          </strong>
+                        </div>
+                        <select
+                          className="transfers-target-select"
+                          disabled={Boolean(secondaryDisplay?.running)}
+                          value={displayPreset}
+                          onChange={(e) =>
+                            setDisplayPreset(e.target.value as DisplayPresetId)
+                          }
+                        >
+                          {(Object.keys(DISPLAY_PRESETS) as DisplayPresetId[]).map(
+                            (id) => (
+                              <option key={id} value={id}>
+                                {language === "cn"
+                                  ? DISPLAY_PRESETS[id].labelCn
+                                  : DISPLAY_PRESETS[id].labelEn}
+                              </option>
+                            ),
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="settings-group-row settings-group-row-toggle">
+                        <div className="settings-row-label">
+                          <strong>
+                            {language === "cn" ? "Retina HiDPI 清晰模式" : "HiDPI Rendering"}
+                          </strong>
+                          <span>
+                            {language === "cn"
+                              ? "按高分屏缩放文本与界面，适配 iPad / 平板观感"
+                              : "Enable macOS HiDPI scaling on the virtual screen"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(secondaryDisplay?.running)}
+                          className="ios-pill-switch"
+                          aria-pressed={displayHiDpi}
+                          onClick={() => setDisplayHiDpi((v) => !v)}
+                        />
+                      </div>
+                    </>
+                  ) : null}
+
+                  <div className="settings-group-row">
+                    <div className="settings-row-label">
+                      <strong>{language === "cn" ? "目标帧率" : "Target FPS"}</strong>
+                    </div>
+                    <div className="segmented-control">
+                      {([30, 45, 60] as const).map((fps) => (
+                        <button
+                          key={fps}
+                          type="button"
+                          disabled={Boolean(secondaryDisplay?.running)}
+                          className={displayFps === fps ? "active" : ""}
+                          onClick={() => setDisplayFps(fps)}
+                        >
+                          {fps} FPS
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="settings-group-block displays-host-footer">
+                    <button
+                      type="button"
+                      className={
+                        secondaryDisplay?.running
+                          ? "secondary-button danger-button"
+                          : "primary-button"
+                      }
+                      disabled={isDisplayBusy || secondaryDisplay?.supported === false}
+                      onClick={() => void handleToggleSecondaryDisplay()}
+                    >
+                      {isDisplayBusy
+                        ? ui.common.pending
+                        : secondaryDisplay?.running
+                          ? language === "cn"
+                            ? "停止无线副屏"
+                            : "Stop Wireless Display"
+                          : language === "cn"
+                            ? "启动无线副屏"
+                            : "Start Wireless Display"}
+                    </button>
+                    {secondaryDisplay?.supported === false ? (
+                      <span className="muted-copy">
+                        {language === "cn"
+                          ? "当前系统暂不支持创建虚拟副屏主机，可使用右侧/下方接收端连接其他 Mac 主机。"
+                          : "Host virtual display currently requires macOS; this machine can act as a receiver."}
+                      </span>
                     ) : null}
-                    {canManageInputService && runtime.inputService.installed ? (
-                      <button
-                        type="button"
-                        className="secondary-button compact-button danger-button"
-                        onClick={() => setInputServiceAction("uninstall")}
-                        disabled={isInputServicePending}
-                      >
-                        {ui.settings.uninstallInputService}
-                      </button>
-                    ) : null}
-                    {canManageInputService ? (
+                  </div>
+                </div>
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h3 className="settings-section-title">
+                    {language === "cn" ? "扫码连接 / 桌面端副屏接收" : "QR Connect & Desktop Receiver"}
+                  </h3>
+                  {secondaryDisplay?.running ? (
+                    <span className="tag-pill tag-pill-rtt">
+                      {language === "cn"
+                        ? `${secondaryDisplay.viewerCount} 台已连 · ${secondaryDisplay.framesSent} 帧`
+                        : `${secondaryDisplay.viewerCount} connected`}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="settings-group-card">
+                  {secondaryDisplay?.running && displayQrMatrix ? (
+                    <div className="settings-group-block qr-connect-box">
+                      <div className="qr-svg-wrap" title={secondaryDisplay.viewerUrl}>
+                        <svg
+                          viewBox={`0 0 ${displayQrMatrix.size + 4} ${displayQrMatrix.size + 4}`}
+                          className="qr-svg"
+                          role="img"
+                          aria-label={secondaryDisplay.viewerUrl}
+                        >
+                          <rect
+                            width={displayQrMatrix.size + 4}
+                            height={displayQrMatrix.size + 4}
+                            fill="#ffffff"
+                            rx="2"
+                          />
+                          {displayQrMatrix.modules.map((row, r) =>
+                            row.map((dark, c) =>
+                              dark ? (
+                                <rect
+                                  key={`${r}-${c}`}
+                                  x={c + 2}
+                                  y={r + 2}
+                                  width={1.03}
+                                  height={1.03}
+                                  fill="#111827"
+                                />
+                              ) : null,
+                            ),
+                          )}
+                        </svg>
+                      </div>
+                      <div className="qr-meta-col">
+                        <strong>
+                          {language === "cn"
+                            ? "用 iPad / 手机相机扫码即可使用"
+                            : "Scan with iPad or phone camera"}
+                        </strong>
+                        <p className="muted-copy">
+                          {language === "cn"
+                            ? "无需安装任何 App，Safari / Chrome 打开即显示独立副屏，支持触控点击、双指滚动与软件键盘。"
+                            : "Zero install needed: open in Safari/Chrome for full-screen display and touch control."}
+                        </p>
+                        <code className="qr-url-code">{secondaryDisplay.viewerUrl}</code>
+                        <div className="inline-actions">
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => {
+                              void writeClipboardText(secondaryDisplay.viewerUrl);
+                              setQrCopied(true);
+                              window.setTimeout(() => setQrCopied(false), 2000);
+                            }}
+                          >
+                            {qrCopied
+                              ? language === "cn"
+                                ? "已复制链接"
+                                : "Copied"
+                              : language === "cn"
+                                ? "复制副屏链接"
+                                : "Copy URL"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() =>
+                              void handleOpenViewerWindow(secondaryDisplay.viewerUrl, false)
+                            }
+                          >
+                            {language === "cn" ? "本机窗口预览" : "Preview Window"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn"
+                            ? "启动左侧无线副屏后自动生成连接二维码"
+                            : "QR code will appear once wireless display starts"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "同局域网下的 iPad、安卓平板、手机或另一台电脑可直接接入。"
+                            : "Connect any tablet, phone, or desktop on the same LAN."}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="settings-group-block">
+                    <div className="settings-row-label" style={{ marginBottom: 8 }}>
+                      <strong>
+                        {language === "cn"
+                          ? "电脑端用作副屏接收（Mac ↔ Windows 互投）"
+                          : "Use This Computer as a Secondary Display"}
+                      </strong>
+                      <span>
+                        {language === "cn"
+                          ? "输入另一台 KVMFlow 主机生成的副屏链接，即可以全屏窗口形式接收它的扩展屏幕。"
+                          : "Paste a host's secondary display URL to open it inside a native receiver window."}
+                      </span>
+                    </div>
+                    <div className="devices-manual-form">
+                      <input
+                        value={remoteDisplayUrl}
+                        onChange={(e) => setRemoteDisplayUrl(e.target.value)}
+                        placeholder="http://192.168.x.x:47845/?token=..."
+                        aria-label={language === "cn" ? "副屏连接地址" : "Secondary display URL"}
+                      />
                       <button
                         type="button"
                         className="secondary-button compact-button"
-                        onClick={() => void refreshInputService()}
-                        disabled={isInputServicePending}
+                        disabled={!remoteDisplayUrl.trim()}
+                        onClick={() => void handleOpenViewerWindow(remoteDisplayUrl, false)}
                       >
-                        {ui.common.refresh}
+                        {language === "cn" ? "窗口打开" : "Window"}
                       </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </section>
-
-              <section className="surface-card settings-card update-card">
-                <div className="card-title-row">
-                  <h2>{ui.settings.updates}</h2>
-                  <span className={`update-status-badge ${updateStatus}`}>
-                    {updateStatusLabel(updateStatus, ui)}
-                  </span>
-                </div>
-                <div className="settings-control-row">
-                  <span>{ui.settings.updateChannel}</span>
-                  <div className="segmented-control" role="group" aria-label={ui.settings.updateChannel}>
-                    {(["stable", "beta"] as UpdateChannel[]).map((channel) => (
-                      <button key={channel} type="button"
-                        className={updateChannel === channel ? "active" : ""}
-                        aria-pressed={updateChannel === channel}
-                        disabled={isSaving || updateStatus === "installing"}
-                        onClick={() => void changeUpdateChannel(channel)}>
-                        {channel === "stable" ? ui.settings.stableChannel : ui.settings.betaChannel}
+                      <button
+                        type="button"
+                        className="primary-button compact-button"
+                        disabled={!remoteDisplayUrl.trim()}
+                        onClick={() => void handleOpenViewerWindow(remoteDisplayUrl, true)}
+                      >
+                        {language === "cn" ? "全屏副屏" : "Fullscreen"}
                       </button>
-                    ))}
+                    </div>
                   </div>
                 </div>
-                <dl className="network-meta compact-meta">
-                  <div>
-                    <dt>{ui.settings.currentVersion}</dt>
-                    <dd>v{appVersion}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.latestVersion}</dt>
-                    <dd>
-                      {latestVersionLabel ? `v${latestVersionLabel}` : "--"}
-                    </dd>
-                  </div>
-                </dl>
-                {updateMessage ? (
-                  <p className={`muted-copy update-message ${updateStatus}`}>
-                    {updateMessage}
-                  </p>
-                ) : null}
-                <div className="inline-actions">
-                  <button
-                    type="button"
-                    className="secondary-button compact-button"
-                    onClick={() => void checkDesktopUpdate()}
-                    disabled={
-                      updateStatus === "checking" ||
-                      updateStatus === "installing"
-                    }
-                  >
-                    {updateStatus === "checking"
-                      ? ui.settings.checkingUpdate
-                      : ui.settings.checkUpdate}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary-button compact-button"
-                    onClick={() => void installDesktopUpdate()}
-                    disabled={
-                      !availableUpdate ||
-                      updateStatus === "checking" ||
-                      updateStatus === "installing"
-                    }
-                  >
-                    {updateStatus === "installing"
-                      ? ui.settings.installingUpdate
-                      : ui.settings.installUpdate}
-                  </button>
-                  {availableUpdate ? (
-                    <button
-                      type="button"
-                      className="secondary-button compact-button"
-                      onClick={dismissDesktopUpdate}
-                      disabled={
-                        isAvailableUpdateDismissed ||
-                        updateStatus === "checking" ||
-                        updateStatus === "installing"
-                      }
-                    >
-                      {ui.settings.dismissUpdate}
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="secondary-button compact-button"
-                    onClick={openUpdateDownloads}
-                    disabled={updateStatus === "installing"}
-                  >
-                    {ui.settings.openReleases}
-                  </button>
-                </div>
-              </section>
-
-              <section className="surface-card performance-card">
-                <div className="card-title-row">
-                  <h2>{ui.settings.performance}</h2>
-                  <button
-                    type="button"
-                    className={`switch-button ${layout.performanceMonitor ? "active" : ""}`}
-                    onClick={() =>
-                      setPerformanceMonitor(!layout.performanceMonitor)
-                    }
-                  >
-                    {layout.performanceMonitor
-                      ? ui.common.enabled
-                      : ui.common.disabled}
-                  </button>
-                </div>
-                <div
-                  className="performance-chart"
-                  aria-label={ui.settings.performance}
-                >
-                  {performanceSamples.length > 0 ? (
-                    performanceSamples.map((sample) => (
-                      <span
-                        key={sample.timestampMs}
-                        style={{
-                          height: `${Math.max(6, Math.min(100, sample.appCpuPercent))}%`,
-                        }}
-                      />
-                    ))
-                  ) : (
-                    <em>{ui.settings.noSamples}</em>
-                  )}
-                </div>
-                <dl className="runtime-meta">
-                  <div>
-                    <dt>{ui.settings.cpu}</dt>
-                    <dd>
-                      {formatPercent(performanceSamples.at(-1)?.appCpuPercent)}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.memory}</dt>
-                    <dd>{formatMemory(performanceSamples.at(-1))}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.packets}</dt>
-                    <dd>{formatPacketRate(performanceSamples)}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.inputRate}</dt>
-                    <dd>{formatInputRate(performanceSamples)}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.clipboardPackets}</dt>
-                    <dd>
-                      {performanceSamples.at(-1)?.clipboardPackets ?? "--"}
-                    </dd>
-                  </div>
-                </dl>
-              </section>
-
-              <section className="surface-card settings-card diagnostic-card">
-                <div className="card-title-row">
-                  <h2>{ui.settings.diagnostics}</h2>
-                  <button
-                    type="button"
-                    className="secondary-button compact-button"
-                    onClick={() => void refreshDiagnostics()}
-                    disabled={isDiagnosticPending}
-                  >
-                    {isDiagnosticPending
-                      ? ui.common.refreshing
-                      : ui.common.refresh}
-                  </button>
-                </div>
-                <dl className="network-meta compact-meta">
-                  <div>
-                    <dt>{ui.settings.peers}</dt>
-                    <dd>{diagnosticInfo?.peerCount ?? lanPeers.length}</dd>
-                  </div>
-                  <div>
-                    <dt>{ui.settings.logDirectory}</dt>
-                    <dd className="diagnostic-path">
-                      {diagnosticInfo?.logDir || "--"}
-                    </dd>
-                  </div>
-                </dl>
-                <div className="inline-actions">
-                  <button
-                    type="button"
-                    className="secondary-button compact-button"
-                    onClick={() => void copyDiagnostics()}
-                    disabled={isDiagnosticPending}
-                  >
-                    {ui.settings.copyDiagnostics}
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button compact-button"
-                    onClick={() => void handleOpenLogDirectory()}
-                    disabled={isDiagnosticPending || !isTauri()}
-                  >
-                    {ui.settings.openLogDirectory}
-                  </button>
-                  {machineRole === "server" || machineRole === "client" ? (
-                    <button
-                      type="button"
-                      className="secondary-button compact-button"
-                      onClick={() => void handleFetchClientLog()}
-                      disabled={isDiagnosticPending || !isTauri()}
-                    >
-                      {machineRole === "client"
-                        ? ui.settings.fetchServerLog
-                        : ui.settings.fetchClientLog}
-                    </button>
-                  ) : null}
-                </div>
-                {diagnosticMessage ? (
-                  <p className="muted-copy diagnostic-message">
-                    {diagnosticMessage}
-                  </p>
-                ) : null}
               </section>
             </div>
           </div>
         </section>
       ) : null}
 
+      {currentTab === "transfers" ? (
+        <section className="page-panel" key="transfers">
+          <div className="settings-sections transfers-workspace">
+            <section className="settings-section">
+              <div className="settings-section-head">
+                <h3 className="settings-section-title">
+                  {language === "cn" ? "发送文件到远端设备" : "Send Files to Device"}
+                </h3>
+                <span className="settings-disclosure-pill">QUIC</span>
+              </div>
+              <div className="settings-group-card">
+                <div className="settings-group-row">
+                  <div className="settings-row-label">
+                    <strong>
+                      {language === "cn" ? "选择目标设备" : "Target Device"}
+                    </strong>
+                    <span>
+                      {language === "cn"
+                        ? "支持单文件、大文件夹与断点续传，也可直接将文件拖入屏幕画布对应设备。"
+                        : "Supports files, folders, and resumable raw QUIC streaming."}
+                    </span>
+                  </div>
+                  <div className="inline-actions">
+                    {(machineRole === "client"
+                      ? layout.pairedControllers.map((c) => ({
+                          id: c.id,
+                          name: c.name || c.ip || c.id,
+                        }))
+                      : serverFileTransferTargets
+                    ).length > 0 ? (
+                      <select
+                        className="transfers-target-select"
+                        aria-label={language === "cn" ? "目标设备" : "Target device"}
+                        value={
+                          transferTargetDeviceId ||
+                          (machineRole === "client"
+                            ? layout.pairedControllers[0]?.id ?? ""
+                            : serverFileTransferTargets[0]?.id ?? "")
+                        }
+                        onChange={(event) =>
+                          setTransferTargetDeviceId(event.target.value)
+                        }
+                      >
+                        {(machineRole === "client"
+                          ? layout.pairedControllers.map((c) => ({
+                              id: c.id,
+                              name: c.name || c.ip || c.id,
+                            }))
+                          : serverFileTransferTargets
+                        ).map((target) => (
+                          <option key={target.id} value={target.id}>
+                            {target.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="tag-pill tag-pill-warning">
+                        {language === "cn" ? "暂无在线设备" : "No online target"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="settings-group-block">
+                  <div className="transfers-drop-actions">
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={isPickingTransferFiles || !fileTransferEnabled}
+                      onClick={() => void handlePickAndSendFiles(false)}
+                    >
+                      {isPickingTransferFiles
+                        ? language === "cn"
+                          ? "发送中…"
+                          : "Sending…"
+                        : language === "cn"
+                          ? "选择文件发送"
+                          : "Choose Files to Send"}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={isPickingTransferFiles || !fileTransferEnabled}
+                      onClick={() => void handlePickAndSendFiles(true)}
+                    >
+                      {language === "cn" ? "选择文件夹发送" : "Choose Folder"}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={!isTauri()}
+                      onClick={() => void openTransfersDirectory()}
+                    >
+                      {language === "cn" ? "打开接收目录" : "Open Transfers Folder"}
+                    </button>
+                  </div>
+                  {!fileTransferEnabled ? (
+                    <p className="muted-copy" style={{ marginTop: 10 }}>
+                      {language === "cn"
+                        ? "文件传输当前已关闭，可在「设置 › 防误触与键鼠」或切换为「办公」场景开启。"
+                        : "File transfer is disabled. Enable it in Settings or switch to Office preset."}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            </section>
+
+            {Object.values(fileTransfers).length > 0 ? (
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h3 className="settings-section-title">
+                    {language === "cn" ? "正在传输" : "Active Transfers"}
+                  </h3>
+                  <span className="settings-disclosure-pill">
+                    {Object.values(fileTransfers).length}
+                  </span>
+                </div>
+                <div className="settings-group-card">
+                  {Object.values(fileTransfers).map((transfer) => {
+                    const percent =
+                      transfer.totalBytes > 0
+                        ? Math.min(
+                            100,
+                            Math.round((transfer.sentBytes / transfer.totalBytes) * 100),
+                          )
+                        : transfer.done
+                          ? 100
+                          : 0;
+                    return (
+                      <div className="settings-group-row" key={transfer.transferId}>
+                        <div className="settings-row-label" style={{ width: "100%" }}>
+                          <div className="card-title-row">
+                            <strong>
+                              {transfer.fileName} → {transfer.targetName}
+                            </strong>
+                            <div className="inline-actions">
+                              <span className="tag-pill">
+                                {transfer.error
+                                  ? language === "cn"
+                                    ? "失败"
+                                    : "Failed"
+                                  : transfer.done
+                                    ? language === "cn"
+                                      ? "已完成"
+                                      : "Done"
+                                    : `${percent}%`}
+                              </span>
+                              {!transfer.done ? (
+                                <button
+                                  type="button"
+                                  className="secondary-button compact-button danger-button"
+                                  onClick={() =>
+                                    void cancelFileTransfer(transfer.transferId)
+                                  }
+                                >
+                                  {language === "cn" ? "取消" : "Cancel"}
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+                          <div className="file-transfer-toast-track" style={{ marginTop: 6 }}>
+                            <div
+                              className="file-transfer-toast-fill"
+                              style={{ width: `${percent}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+
+            {sentHistory.length > 0 ? (
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h3 className="settings-section-title">
+                    {language === "cn" ? "最近发送记录" : "Recent Sent History"}
+                  </h3>
+                  <button
+                    type="button"
+                    className="settings-link-action"
+                    onClick={() => setSentHistory([])}
+                  >
+                    {language === "cn" ? "清空记录" : "Clear"}
+                  </button>
+                </div>
+                <div className="settings-group-card">
+                  {sentHistory.map((item) => (
+                    <div className="settings-group-row" key={item.transferId}>
+                      <div className="settings-row-label">
+                        <strong>
+                          {item.fileName} → {item.targetName}
+                        </strong>
+                        <span>
+                          {formatFileTransferBytes(item.totalBytes)} ·{" "}
+                          {new Date(item.finishedAtMs).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <span
+                        className={`tag-pill ${
+                          item.error ? "tag-pill-warning" : "tag-pill-rtt"
+                        }`}
+                      >
+                        {item.error
+                          ? item.error
+                          : language === "cn"
+                            ? "已送达"
+                            : "Delivered"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            <section className="settings-section">
+              <div className="settings-section-head">
+                <h3 className="settings-section-title">
+                  {language === "cn" ? "已接收文件记录 (KVMFlow Transfers)" : "Received Files"}
+                </h3>
+                <button
+                  type="button"
+                  className="settings-link-action"
+                  onClick={() => void refreshReceivedTransfers()}
+                >
+                  {ui.common.refresh}
+                </button>
+              </div>
+              <div className="settings-group-card">
+                {receivedTransfers.length === 0 ? (
+                  <div className="settings-group-row">
+                    <div className="settings-row-label">
+                      <strong>
+                        {language === "cn" ? "暂无接收文件" : "No received files yet"}
+                      </strong>
+                      <span>
+                        {language === "cn"
+                          ? "远端发送的文件会自动保存在「下载 / KVMFlow Transfers」。"
+                          : "Files sent from paired peers appear here."}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  receivedTransfers.map((entry) => (
+                    <div className="settings-group-row" key={entry.path}>
+                      <div className="settings-row-label">
+                        <strong>
+                          {entry.isDir ? "📁 " : "📄 "}
+                          {entry.name}
+                        </strong>
+                        <span>
+                          {entry.isDir
+                            ? language === "cn"
+                              ? "文件夹"
+                              : "Folder"
+                            : formatFileTransferBytes(entry.sizeBytes)}{" "}
+                          ·{" "}
+                          {entry.modifiedMs
+                            ? new Date(entry.modifiedMs).toLocaleString()
+                            : ""}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="secondary-button compact-button"
+                        onClick={() => void openTransfersDirectory()}
+                      >
+                        {language === "cn" ? "在访达中显示" : "Reveal"}
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
+          </div>
+        </section>
+      ) : null}
+
+      {currentTab === "settings" ? (
+        <section className="page-panel" key="settings">
+          <div className="settings-sections">
+            <div className="settings-category-bar" role="tablist" aria-label={ui.tabs.settings}>
+              {(
+                [
+                  ["general", language === "cn" ? "常规" : "General"],
+                  ["input", language === "cn" ? "防误触与键鼠" : "Input & Guard"],
+                  ["shortcuts", language === "cn" ? "快捷键与透传" : "Shortcuts"],
+                  ["network", language === "cn" ? "网络与诊断" : "Network"],
+                ] as const
+              ).map(([cat, label]) => (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={settingsCategory === cat}
+                  className={`settings-category-pill ${
+                    settingsCategory === cat ? "active" : ""
+                  }`}
+                  onClick={() => setSettingsCategory(cat)}
+                >
+                  {label}
+                  {cat === "network" && needsMacPermission ? (
+                    <span className="settings-cat-alert-dot" aria-hidden="true" />
+                  ) : null}
+                </button>
+              ))}
+            </div>
+
+            {settingsCategory === "general" ? (
+              <div className="settings-cat-grid">
+                <section className="settings-section">
+                  <h3 className="settings-section-title">
+                    {language === "cn" ? "通用与外观" : "General & Appearance"}
+                  </h3>
+                  <div className="settings-group-card">
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.roleTitle}</strong>
+                        <span>{ui.settings.roleCopy}</span>
+                      </div>
+                      <div className="segmented-control">
+                        <button
+                          type="button"
+                          className={machineRole === "server" ? "active" : ""}
+                          onClick={() => void setMachineRole("server")}
+                        >
+                          {ui.roles.server}
+                        </button>
+                        <button
+                          type="button"
+                          className={machineRole === "client" ? "active" : ""}
+                          onClick={() => void setMachineRole("client")}
+                        >
+                          {ui.roles.client}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.language}</strong>
+                      </div>
+                      <div className="segmented-control">
+                        <button
+                          type="button"
+                          className={language === "cn" ? "active" : ""}
+                          onClick={() => setLanguage("cn")}
+                        >
+                          {ui.settings.simplifiedChinese}
+                        </button>
+                        <button
+                          type="button"
+                          className={language === "en" ? "active" : ""}
+                          onClick={() => setLanguage("en")}
+                        >
+                          {ui.settings.english}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.theme}</strong>
+                      </div>
+                      <div className="segmented-control">
+                        {(["system", "dark", "light"] as ThemeMode[]).map(
+                          (mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              className={themeMode === mode ? "active" : ""}
+                              onClick={() => setThemeMode(mode)}
+                            >
+                              {mode === "system"
+                                ? ui.settings.system
+                                : mode === "dark"
+                                  ? ui.settings.dark
+                                  : ui.settings.light}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="settings-group-row settings-group-row-toggle">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.autostart}</strong>
+                        <span>
+                          {language === "cn"
+                            ? "登录系统后静默驻留右上角菜单栏"
+                            : "Start quietly in the menu bar at login"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        aria-pressed={autostartEnabled}
+                        aria-label={ui.settings.autostart}
+                        onClick={() => void handleSetAutostart(!autostartEnabled)}
+                      />
+                    </div>
+
+                    <div className="settings-group-row settings-group-row-toggle">
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "共享时保持唤醒" : "Prevent System Sleep"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "共享运行期间防止本机自动熄屏或休眠导致断连"
+                            : "Keep display & system awake while sharing is active"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        aria-pressed={Boolean(layout.preventSleep)}
+                        aria-label={
+                          language === "cn" ? "共享时保持唤醒" : "Prevent Sleep"
+                        }
+                        onClick={() => setPreventSleep(!layout.preventSleep)}
+                      />
+                    </div>
+                  </div>
+                </section>
+
+                <section className="settings-section">
+                  <div className="settings-section-head">
+                    <h3 className="settings-section-title">{ui.settings.updates}</h3>
+                    <span className={`update-status-badge ${updateStatus}`}>
+                      {updateStatusLabel(updateStatus, ui)}
+                    </span>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.updateChannel}</strong>
+                      </div>
+                      <div
+                        className="segmented-control"
+                        role="group"
+                        aria-label={ui.settings.updateChannel}
+                      >
+                        {(["stable", "beta"] as UpdateChannel[]).map((channel) => (
+                          <button
+                            key={channel}
+                            type="button"
+                            className={updateChannel === channel ? "active" : ""}
+                            aria-pressed={updateChannel === channel}
+                            disabled={isSaving || updateStatus === "installing"}
+                            onClick={() => void changeUpdateChannel(channel)}
+                          >
+                            {channel === "stable"
+                              ? ui.settings.stableChannel
+                              : ui.settings.betaChannel}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>
+                          {ui.settings.currentVersion} v{appVersion}
+                        </strong>
+                        <span>
+                          {updateMessage ||
+                            (latestVersionLabel
+                              ? `${ui.settings.latestVersion} v${latestVersionLabel}`
+                              : ui.settings.updatesCopy)}
+                        </span>
+                      </div>
+                      <div className="inline-actions">
+                        <button
+                          type="button"
+                          className="secondary-button compact-button"
+                          onClick={() => void checkDesktopUpdate()}
+                          disabled={
+                            updateStatus === "checking" ||
+                            updateStatus === "installing"
+                          }
+                        >
+                          {updateStatus === "checking"
+                            ? ui.settings.checkingUpdate
+                            : ui.settings.checkUpdate}
+                        </button>
+                        {availableUpdate ? (
+                          <>
+                            <button
+                              type="button"
+                              className="primary-button compact-button"
+                              onClick={() => void installDesktopUpdate()}
+                              disabled={
+                                updateStatus === "checking" ||
+                                updateStatus === "installing"
+                              }
+                            >
+                              {updateStatus === "installing"
+                                ? ui.settings.installingUpdate
+                                : ui.settings.installUpdate}
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button compact-button"
+                              onClick={dismissDesktopUpdate}
+                              disabled={
+                                isAvailableUpdateDismissed ||
+                                updateStatus === "checking" ||
+                                updateStatus === "installing"
+                              }
+                            >
+                              {ui.settings.dismissUpdate}
+                            </button>
+                          </>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="secondary-button compact-button"
+                          onClick={openUpdateDownloads}
+                          disabled={updateStatus === "installing"}
+                        >
+                          {ui.settings.openReleases}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            ) : null}
+
+            {settingsCategory === "input" ? (
+              <div className="settings-cat-grid">
+                <section className="settings-section">
+                  <h3 className="settings-section-title">
+                    {language === "cn" ? "边缘防误触与锁定" : "Edge Guard & Cursor Lock"}
+                  </h3>
+                  <div className="settings-group-card">
+                    <div
+                      className={`settings-group-row settings-group-row-toggle ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "锁定光标到本机屏幕" : "Lock Cursor to Local Screen"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "临时锁死当前屏幕，看视频/玩游戏时不滑入其他电脑"
+                            : "Prevent mouse from crossing screen edges without stopping runtime"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        disabled={machineRole === "client"}
+                        aria-pressed={Boolean(layout.cursorLocked)}
+                        onClick={() => void handleToggleCursorLock()}
+                      />
+                    </div>
+
+                    <div
+                      className={`settings-group-row ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "边缘穿越停留延迟" : "Edge Crossing Dwell"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "要求鼠标在屏边停留指定时长后再跨屏，减少边缘误触"
+                            : "Wait before crossing screen edges to reduce accidental switches"}
+                        </span>
+                      </div>
+                      <div className="segmented-control">
+                        {(
+                          [
+                            [0, language === "cn" ? "即时" : "0ms"],
+                            [120, "120ms"],
+                            [240, "240ms"],
+                          ] as const
+                        ).map(([ms, label]) => (
+                          <button
+                            key={ms}
+                            type="button"
+                            disabled={machineRole === "client"}
+                            className={
+                              (layout.edgeCrossingDelayMs ?? 0) === ms ? "active" : ""
+                            }
+                            onClick={() => setEdgeCrossingDelayMs(ms)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div
+                      className={`settings-group-row ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "按住修饰键才穿越边缘" : "Require Modifier to Cross"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "开启后仅当按住指定修饰键时鼠标才可跨屏"
+                            : "Require holding a modifier key before mouse crosses screen edge"}
+                        </span>
+                      </div>
+                      <div className="segmented-control">
+                        {(
+                          [
+                            ["none", language === "cn" ? "无需" : "None"],
+                            ["alt", "Alt"],
+                            ["control", "Ctrl"],
+                            ["meta", metaKeyLabel],
+                          ] as const
+                        ).map(([mod, label]) => (
+                          <button
+                            key={mod}
+                            type="button"
+                            disabled={machineRole === "client"}
+                            className={
+                              (layout.edgeCrossingModifier ?? "none") === mod
+                                ? "active"
+                                : ""
+                            }
+                            onClick={() => setEdgeCrossingModifier(mod)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div
+                      className={`settings-group-row ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "屏幕角落防误触死区" : "Corner Crossing Deadzone"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "屏幕四角留出缓冲死区，防止点击关闭按钮或触发角时误穿屏"
+                            : "Prevent crossing right at top/bottom screen corners"}
+                        </span>
+                      </div>
+                      <div className="segmented-control">
+                        {(
+                          [
+                            [0, language === "cn" ? "关闭" : "Off"],
+                            [20, "20px"],
+                            [40, "40px"],
+                          ] as const
+                        ).map(([px, label]) => (
+                          <button
+                            key={px}
+                            type="button"
+                            disabled={machineRole === "client"}
+                            className={
+                              (layout.edgeCornerDeadzonePx ?? 20) === px ? "active" : ""
+                            }
+                            onClick={() => setEdgeCornerDeadzonePx(px)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div
+                      className={`settings-group-row settings-group-row-toggle ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn"
+                            ? "全屏应用时自动暂停跨屏"
+                            : "Pause Crossing in Fullscreen Apps"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "本机全屏玩游戏或全屏看视频时自动锁定边缘，防止滑出屏幕"
+                            : "Automatically block edge crossing while using a fullscreen app"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        disabled={machineRole === "client"}
+                        aria-pressed={Boolean(layout.autoPauseFullscreen)}
+                        onClick={() =>
+                          setAutoPauseFullscreen(!layout.autoPauseFullscreen)
+                        }
+                      />
+                    </div>
+
+                    <div
+                      className={`settings-group-row settings-group-row-toggle ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.lockSync}</strong>
+                        <span>{ui.settings.lockSyncCopy}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        disabled={machineRole === "client"}
+                        aria-pressed={Boolean(layout.lockSync)}
+                        aria-label={ui.settings.lockSync}
+                        onClick={() => setLockSync(!layout.lockSync)}
+                      />
+                    </div>
+                  </div>
+                </section>
+
+                <section className="settings-section">
+                  <h3 className="settings-section-title">
+                    {language === "cn"
+                      ? "同步、文件传输与隔空投送"
+                      : "Sync, Transfers & AirDrop"}
+                  </h3>
+                  <div className="settings-group-card">
+                    <div className="settings-group-row settings-group-row-toggle">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.clipboard}</strong>
+                        <span>{ui.settings.clipboardCopy}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        aria-pressed={layout.clipboardSync}
+                        aria-label={ui.settings.clipboard}
+                        onClick={() => setClipboardSync(!layout.clipboardSync)}
+                      />
+                    </div>
+
+                    <div className="settings-group-row settings-group-row-toggle">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.fileTransfer}</strong>
+                        <span>{ui.settings.fileTransferCopy}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        aria-pressed={layout.fileTransferEnabled}
+                        aria-label={ui.settings.fileTransfer}
+                        onClick={() =>
+                          setFileTransferEnabled(!layout.fileTransferEnabled)
+                        }
+                      />
+                    </div>
+
+                    {localPlatform.includes("mac") ? (
+                      <div
+                        className={`settings-group-row ${
+                          machineRole === "client" ? "settings-row-disabled" : ""
+                        }`}
+                      >
+                        <div className="settings-row-label">
+                          <strong>{ui.settings.airdropRelay}</strong>
+                          <span>{ui.settings.airdropRelayCopy}</span>
+                        </div>
+                        <div
+                          className="segmented-control"
+                          role="group"
+                          aria-label={ui.settings.airdropRelay}
+                        >
+                          {(
+                            [
+                              ["auto", ui.settings.airdropRelayAuto],
+                              ["always", ui.settings.airdropRelayAlways],
+                              ["never", ui.settings.airdropRelayNever],
+                            ] as const
+                          ).map(([mode, label]) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              disabled={machineRole === "client"}
+                              className={
+                                (layout.airdropRelay ?? "auto") === mode
+                                  ? "active"
+                                  : ""
+                              }
+                              aria-pressed={(layout.airdropRelay ?? "auto") === mode}
+                              onClick={() => setAirdropRelay(mode)}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {layout.fileTransferEnabled ? (
+                      <div className="settings-group-row">
+                        <div className="settings-row-label">
+                          <strong>{ui.settings.transfersCleanup}</strong>
+                          <span>{ui.settings.transfersCleanupCopy}</span>
+                        </div>
+                        <div
+                          className="segmented-control"
+                          role="group"
+                          aria-label={ui.settings.transfersCleanup}
+                        >
+                          {(
+                            [
+                              [0, ui.settings.transfersCleanupOff],
+                              [1, ui.settings.transfersCleanupDay],
+                              [7, ui.settings.transfersCleanupWeek],
+                              [30, ui.settings.transfersCleanupMonth],
+                            ] as const
+                          ).map(([days, label]) => (
+                            <button
+                              key={days}
+                              type="button"
+                              className={
+                                (layout.transfersCleanupDays ?? 0) === days
+                                  ? "active"
+                                  : ""
+                              }
+                              aria-pressed={
+                                (layout.transfersCleanupDays ?? 0) === days
+                              }
+                              onClick={() => setTransfersCleanupDays(days)}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {machineRole === "client" ? (
+                      <div className="settings-group-row">
+                        <div className="settings-row-label">
+                          <strong>{ui.settings.pairedWith}</strong>
+                          <span>
+                            {layout.pairedControllers.length > 0
+                              ? layout.pairedControllers
+                                  .map(
+                                    (controller) =>
+                                      controller.name ||
+                                      controller.ip ||
+                                      controller.id,
+                                  )
+                                  .join("、")
+                              : ui.settings.notPaired}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="secondary-button compact-button danger-button"
+                          disabled={layout.pairedControllers.length === 0}
+                          onClick={() => void handleResetPairing()}
+                        >
+                          {ui.settings.resetPairing}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                </section>
+              </div>
+            ) : null}
+
+            {settingsCategory === "shortcuts" ? (
+              <div className="settings-cat-grid">
+                <section className="settings-section">
+                  <div className="settings-section-head">
+                    <h3 className="settings-section-title">
+                      {language === "cn" ? "控制快捷键" : "Control Shortcuts"}
+                    </h3>
+                    {machineRole === "server" &&
+                    (layout.edgeSwitchHotkey !== defaultLayout.edgeSwitchHotkey ||
+                      layout.screenSwitchHotkeys.left !==
+                        defaultLayout.screenSwitchHotkeys.left ||
+                      layout.screenSwitchHotkeys.right !==
+                        defaultLayout.screenSwitchHotkeys.right ||
+                      layout.screenSwitchHotkeys.up !==
+                        defaultLayout.screenSwitchHotkeys.up ||
+                      layout.screenSwitchHotkeys.down !==
+                        defaultLayout.screenSwitchHotkeys.down) ? (
+                      <button
+                        type="button"
+                        className="settings-link-action"
+                        onClick={() =>
+                          updateLayout((current) => ({
+                            ...current,
+                            edgeSwitchHotkey: defaultLayout.edgeSwitchHotkey,
+                            screenSwitchHotkeys: {
+                              ...defaultLayout.screenSwitchHotkeys,
+                            },
+                          }))
+                        }
+                      >
+                        {language === "cn" ? "恢复默认快捷键" : "Reset defaults"}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="settings-group-card">
+                    <div
+                      className={`settings-group-row ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.edgeSwitchHotkey}</strong>
+                        <span>{ui.settings.edgeSwitchHotkeyCopy}</span>
+                      </div>
+                      <div className="shortcut-recorder-wrap">
+                        <button
+                          type="button"
+                          ref={edgeSwitchHotkeyButtonRef}
+                          disabled={machineRole === "client"}
+                          className={`hotkey-recorder-button uu-recorder-pill ${
+                            isCapturingEdgeSwitchHotkey ? "recording" : ""
+                          }`}
+                          aria-pressed={isCapturingEdgeSwitchHotkey}
+                          onClick={() =>
+                            setIsCapturingEdgeSwitchHotkey(
+                              (recording) => !recording,
+                            )
+                          }
+                        >
+                          {isCapturingEdgeSwitchHotkey
+                            ? ui.settings.edgeSwitchHotkeyRecording
+                            : renderHotkeyTags(
+                                formatEdgeSwitchHotkeyForDisplay(
+                                  layout.edgeSwitchHotkey,
+                                  metaKeyLabel,
+                                ),
+                                localPlatform,
+                                language,
+                              )}
+                        </button>
+                        {machineRole === "server" &&
+                        layout.edgeSwitchHotkey !== "disabled" ? (
+                          <button
+                            type="button"
+                            className="shortcut-clear-button"
+                            title={language === "cn" ? "清空快捷键" : "Clear shortcut"}
+                            aria-label={language === "cn" ? "清空快捷键" : "Clear shortcut"}
+                            onClick={() => {
+                              setIsCapturingEdgeSwitchHotkey(false);
+                              setEdgeSwitchHotkey("disabled");
+                            }}
+                          >
+                            <WindowCloseIcon />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div
+                      className={`settings-group-row settings-group-row-stack ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.screenSwitchTitle}</strong>
+                        <span>{ui.settings.screenSwitchCopy}</span>
+                      </div>
+                      <div className="uu-shortcut-grid">
+                        {(
+                          [
+                            ["left", "←", language === "cn" ? "切到左侧屏幕" : "Switch Left"],
+                            ["right", "→", language === "cn" ? "切到右侧屏幕" : "Switch Right"],
+                            ["up", "↑", language === "cn" ? "切到上方屏幕" : "Switch Up"],
+                            ["down", "↓", language === "cn" ? "切到下方屏幕" : "Switch Down"],
+                          ] as const
+                        ).map(([dir, glyph, label]) => {
+                          const boundValue = layout.screenSwitchHotkeys[dir];
+                          const isRecording = capturingDirection === dir;
+                          return (
+                            <div
+                              key={dir}
+                              className={`uu-shortcut-cell ${isRecording ? "recording" : ""}`}
+                            >
+                              <span className="uu-shortcut-action">
+                                <span className="uu-shortcut-dir" aria-hidden="true">
+                                  {glyph}
+                                </span>
+                                <span>{label}</span>
+                              </span>
+                              <div className="shortcut-recorder-wrap">
+                                <button
+                                  type="button"
+                                  disabled={machineRole === "client"}
+                                  ref={(el) => {
+                                    screenSwitchButtonRefs.current[dir] = el;
+                                  }}
+                                  className={`hotkey-recorder-button uu-recorder-pill ${
+                                    isRecording ? "recording" : ""
+                                  }`}
+                                  aria-pressed={isRecording}
+                                  onClick={() =>
+                                    setCapturingDirection((current) =>
+                                      current === dir ? null : dir,
+                                    )
+                                  }
+                                >
+                                  {isRecording
+                                    ? ui.settings.screenSwitchRecording
+                                    : renderHotkeyTags(
+                                        formatEdgeSwitchHotkeyForDisplay(
+                                          boundValue,
+                                          metaKeyLabel,
+                                        ),
+                                        localPlatform,
+                                        language,
+                                      )}
+                                </button>
+                                {machineRole === "server" &&
+                                boundValue !== "disabled" ? (
+                                  <button
+                                    type="button"
+                                    className="shortcut-clear-button"
+                                    title={language === "cn" ? "清空快捷键" : "Clear shortcut"}
+                                    aria-label={language === "cn" ? "清空快捷键" : "Clear shortcut"}
+                                    onClick={() => {
+                                      setCapturingDirection((current) =>
+                                        current === dir ? null : current,
+                                      );
+                                      setScreenSwitchHotkey(dir, "disabled");
+                                    }}
+                                  >
+                                    <WindowCloseIcon />
+                                  </button>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="settings-section">
+                  <h3 className="settings-section-title">
+                    {language === "cn"
+                      ? "按键透传与修饰键映射"
+                      : "Shortcut Passthrough & Mapping"}
+                  </h3>
+                  <div className="settings-group-card">
+                    <div
+                      className={`settings-group-row settings-group-row-toggle ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn"
+                            ? "将系统快捷键发往对端"
+                            : "Forward System Shortcuts to Remote"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "关闭后 Cmd+Tab / Alt+Tab / Cmd+Space / Cmd+Q 强制保留在本机"
+                            : "When off, Cmd+Tab / Alt+Tab / Spotlight stay on local computer"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        disabled={machineRole === "client"}
+                        aria-pressed={layout.forwardSystemShortcuts ?? true}
+                        onClick={() =>
+                          setForwardSystemShortcuts(
+                            !(layout.forwardSystemShortcuts ?? true),
+                          )
+                        }
+                      />
+                    </div>
+
+                    <div
+                      className={`settings-group-row settings-group-row-stack ${
+                        machineRole === "client" ? "settings-row-disabled" : ""
+                      }`}
+                    >
+                      <div className="card-title-row">
+                        <div className="settings-row-label">
+                          <strong>
+                            {language === "cn"
+                              ? "仅本机响应快捷键白名单"
+                              : "Local-Only Hotkey Whitelist"}
+                          </strong>
+                          <span>
+                            {language === "cn"
+                              ? "即使正在操控远端，按下这些组合键也仅触发本机功能（如截图快捷键）"
+                              : "These combinations are never sent remotely even while controlling a peer"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          ref={localHotkeyButtonRef}
+                          disabled={machineRole === "client"}
+                          className={`secondary-button compact-button ${
+                            capturingLocalHotkey ? "recording" : ""
+                          }`}
+                          onClick={() =>
+                            setCapturingLocalHotkey((current) => !current)
+                          }
+                        >
+                          {capturingLocalHotkey
+                            ? language === "cn"
+                              ? "请按下组合键…"
+                              : "Press keys…"
+                            : language === "cn"
+                              ? "+ 录入仅本机按键"
+                              : "+ Add Local Key"}
+                        </button>
+                      </div>
+                      {(layout.localOnlyHotkeys ?? []).length > 0 ? (
+                        <div className="local-hotkey-chips">
+                          {(layout.localOnlyHotkeys ?? []).map((hotkey) => (
+                            <span key={hotkey} className="local-hotkey-chip">
+                              {renderHotkeyTags(
+                                formatEdgeSwitchHotkeyForDisplay(hotkey, metaKeyLabel),
+                                localPlatform,
+                                language,
+                              )}
+                              <button
+                                type="button"
+                                className="shortcut-clear-button"
+                                aria-label={`Remove ${hotkey}`}
+                                onClick={() => removeLocalOnlyHotkey(hotkey)}
+                              >
+                                <WindowCloseIcon />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="settings-group-row settings-group-row-toggle">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.modifierTitle}</strong>
+                        <span>{ui.settings.modifierCopy}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        aria-pressed={layout.modifierRemap}
+                        aria-label={ui.settings.modifierTitle}
+                        onClick={() => setModifierRemap(!layout.modifierRemap)}
+                      />
+                    </div>
+
+                    {layout.modifierRemap ? (
+                      <>
+                        <button
+                          type="button"
+                          className="settings-disclosure-row settings-disclosure-subrow"
+                          aria-expanded={showModifierDetails}
+                          onClick={() => setShowModifierDetails((open) => !open)}
+                        >
+                          <div className="settings-row-label">
+                            <strong>
+                              {language === "cn"
+                                ? "自定义按键映射"
+                                : "Custom Key Mapping"}
+                            </strong>
+                            <span>
+                              {`Ctrl → ${ui.settings.modifierTargets[layout.modifierMap.control]} · Alt → ${ui.settings.modifierTargets[layout.modifierMap.alt]} · ⌘/Win → ${ui.settings.modifierTargets[layout.modifierMap.meta]}`}
+                            </span>
+                          </div>
+                          <span className="settings-disclosure-meta">
+                            <span
+                              className={`settings-disclosure-chevron ${
+                                showModifierDetails ? "open" : ""
+                              }`}
+                              aria-hidden="true"
+                            >
+                              ›
+                            </span>
+                          </span>
+                        </button>
+
+                        {showModifierDetails
+                          ? (
+                              [
+                                ["control", ui.settings.modifierRowControl],
+                                ["alt", ui.settings.modifierRowAlt],
+                                ["meta", ui.settings.modifierRowMeta],
+                              ] as [keyof ModifierMap, string][]
+                            ).map(([rowKey, rowLabel]) => (
+                              <div
+                                className="settings-group-row settings-sub-row"
+                                key={rowKey}
+                              >
+                                <div className="settings-row-label">
+                                  <strong>{rowLabel}</strong>
+                                </div>
+                                <div className="segmented-control">
+                                  {(
+                                    ["control", "alt", "meta", "same"] as ModifierTarget[]
+                                  ).map((target) => (
+                                    <button
+                                      key={target}
+                                      type="button"
+                                      className={
+                                        layout.modifierMap[rowKey] === target
+                                          ? "active"
+                                          : ""
+                                      }
+                                      onClick={() =>
+                                        setModifierMapTarget(rowKey, target)
+                                      }
+                                    >
+                                      {ui.settings.modifierTargets[target]}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            ))
+                          : null}
+                      </>
+                    ) : null}
+                  </div>
+                </section>
+              </div>
+            ) : null}
+
+            {settingsCategory === "network" ? (
+              <div className="settings-cat-grid">
+                {localPlatform.includes("mac") ? (
+                  <section className="settings-section">
+                    <h3 className="settings-section-title">
+                      {language === "cn" ? "系统权限" : "System Permissions"}
+                    </h3>
+                    <div className="settings-group-card">
+                      <div className="settings-group-row">
+                        <div className="settings-row-label">
+                          <strong>
+                            {needsMacPermission
+                              ? language === "cn"
+                                ? "辅助功能与输入监控未启用"
+                                : "Accessibility & Input Monitoring required"
+                              : language === "cn"
+                                ? "系统输入权限正常"
+                                : "Input Permissions Ready"}
+                          </strong>
+                          <span>
+                            {language === "cn"
+                              ? "一键打开对应系统设置开启 KVMFlow，授权后点击重启即可生效。"
+                              : "Open System Settings to enable KVMFlow, then relaunch."}
+                          </span>
+                        </div>
+                        <div className="inline-actions">
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() =>
+                              void handleOpenMacosPermission("accessibility")
+                            }
+                          >
+                            {language === "cn" ? "打开辅助功能" : "Accessibility"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() =>
+                              void handleOpenMacosPermission("input_monitoring")
+                            }
+                          >
+                            {language === "cn" ? "打开输入监控" : "Input Monitoring"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() =>
+                              void handleOpenMacosPermission("screen_recording")
+                            }
+                          >
+                            {language === "cn" ? "打开屏幕录制" : "Screen Recording"}
+                          </button>
+                          <button
+                            type="button"
+                            className="primary-button compact-button"
+                            onClick={() => void handleRelaunchApp()}
+                            disabled={isAppRelaunchPending}
+                          >
+                            {isAppRelaunchPending
+                              ? ui.common.relaunching
+                              : ui.common.relaunch}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                ) : null}
+
+                <section className="settings-section">
+                  <h3 className="settings-section-title">
+                    {ui.settings.transport} · {ui.settings.localInfo}
+                  </h3>
+                  <div className="settings-group-card">
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.portMode}</strong>
+                        <span>{ui.settings.transportCopy}</span>
+                      </div>
+                      <div className="segmented-control">
+                        {(["auto", "fixed"] as TransportPortMode[]).map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            className={
+                              layout.transportPortMode === mode ? "active" : ""
+                            }
+                            onClick={() => setTransportPortMode(mode)}
+                          >
+                            {mode === "auto"
+                              ? ui.settings.autoPort
+                              : ui.settings.fixedPort}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="settings-group-row">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.portValue}</strong>
+                        <span>{ui.settings.portHelp}</span>
+                      </div>
+                      <input
+                        className="settings-number-input"
+                        type="number"
+                        min="1024"
+                        max="65535"
+                        key={layout.transportPort}
+                        defaultValue={layout.transportPort}
+                        placeholder={ui.settings.portPlaceholder}
+                        onBlur={(event) => {
+                          const raw = event.target.value.trim();
+                          const port =
+                            raw === ""
+                              ? layout.transportPort
+                              : normalizePort(Number(raw));
+                          event.target.value = String(port);
+                          if (port !== layout.transportPort) {
+                            setTransportPort(port);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.currentTarget.blur();
+                          }
+                        }}
+                      />
+                    </div>
+
+                    <div className="settings-group-block">
+                      <dl className="settings-kv-grid">
+                        <div>
+                          <dt>{ui.settings.name}</dt>
+                          <dd>{runtime.discovery.localPeer.name}</dd>
+                        </div>
+                        <div>
+                          <dt>{ui.settings.address}</dt>
+                          <dd>{runtime.discovery.localPeer.ip}</dd>
+                        </div>
+                        <div>
+                          <dt>{ui.settings.ports}</dt>
+                          <dd>
+                            UDP {runtime.discovery.port} · QUIC{" "}
+                            {runtime.discovery.localPeer.quicPort}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>{ui.settings.activeDevice}</dt>
+                          <dd>{activeDevice?.name ?? ui.common.none}</dd>
+                        </div>
+                        <div>
+                          <dt>
+                            {ui.settings.privilege}
+                            <InfoTip
+                              label={ui.settings.privilege}
+                              text={ui.settings.privilegeCopy}
+                            />
+                          </dt>
+                          <dd>
+                            {runtime.privilege.isElevated
+                              ? ui.settings.adminPrivilege
+                              : ui.settings.standardPrivilege}
+                          </dd>
+                        </div>
+                        {usesWindowsChrome && machineRole === "client" ? (
+                          <div>
+                            <dt>{ui.settings.inputServiceTitle}</dt>
+                            <dd>{inputServiceStatusLabel}</dd>
+                          </div>
+                        ) : null}
+                      </dl>
+                      {runtime.privilege.canElevate || canManageInputService ? (
+                        <div className="inline-actions" style={{ marginTop: 12 }}>
+                          {runtime.privilege.canElevate ? (
+                            <button
+                              type="button"
+                              className="primary-button compact-button"
+                              onClick={() => void handleRestartAsAdmin()}
+                              disabled={isAdminRestartPending}
+                            >
+                              {isAdminRestartPending
+                                ? ui.settings.adminRestarting
+                                : ui.settings.restartAsAdmin}
+                            </button>
+                          ) : null}
+                          {canManageInputService ? (
+                            <button
+                              type="button"
+                              className="primary-button compact-button"
+                              onClick={() => setInputServiceAction("install")}
+                              disabled={isInputServicePending}
+                            >
+                              {isInputServicePending
+                                ? ui.common.pending
+                                : inputServiceInstalled
+                                  ? ui.settings.reinstallInputService
+                                  : ui.settings.installInputService}
+                            </button>
+                          ) : null}
+                          {canManageInputService && runtime.inputService.installed ? (
+                            <button
+                              type="button"
+                              className="secondary-button compact-button danger-button"
+                              onClick={() => setInputServiceAction("uninstall")}
+                              disabled={isInputServicePending}
+                            >
+                              {ui.settings.uninstallInputService}
+                            </button>
+                          ) : null}
+                          {canManageInputService ? (
+                            <button
+                              type="button"
+                              className="secondary-button compact-button"
+                              onClick={() => void refreshInputService()}
+                              disabled={isInputServicePending}
+                            >
+                              {ui.common.refresh}
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="settings-section">
+                  <h3 className="settings-section-title">
+                    {ui.settings.diagnostics} · {ui.settings.performance}
+                  </h3>
+                  <div className="settings-group-card">
+                    <div className="settings-group-row settings-group-row-toggle">
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.performance}</strong>
+                        <span>{ui.settings.performanceCopy}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ios-pill-switch"
+                        aria-pressed={layout.performanceMonitor}
+                        aria-label={ui.settings.performance}
+                        onClick={() =>
+                          setPerformanceMonitor(!layout.performanceMonitor)
+                        }
+                      />
+                    </div>
+
+                    {layout.performanceMonitor ? (
+                      <div className="settings-group-block">
+                        <div
+                          className="performance-chart"
+                          aria-label={ui.settings.performance}
+                        >
+                          {performanceSamples.length > 0 ? (
+                            performanceSamples.map((sample) => (
+                              <span
+                                key={sample.timestampMs}
+                                style={{
+                                  height: `${Math.max(6, Math.min(100, sample.appCpuPercent))}%`,
+                                }}
+                              />
+                            ))
+                          ) : (
+                            <em>{ui.settings.noSamples}</em>
+                          )}
+                        </div>
+                        <dl className="runtime-meta" style={{ marginTop: 10 }}>
+                          <div>
+                            <dt>{ui.settings.cpu}</dt>
+                            <dd>
+                              {formatPercent(
+                                performanceSamples.at(-1)?.appCpuPercent,
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>{ui.settings.memory}</dt>
+                            <dd>{formatMemory(performanceSamples.at(-1))}</dd>
+                          </div>
+                          <div>
+                            <dt>{ui.settings.packets}</dt>
+                            <dd>{formatPacketRate(performanceSamples)}</dd>
+                          </div>
+                          <div>
+                            <dt>{ui.settings.inputRate}</dt>
+                            <dd>{formatInputRate(performanceSamples)}</dd>
+                          </div>
+                          <div>
+                            <dt>{ui.settings.clipboardPackets}</dt>
+                            <dd>
+                              {performanceSamples.at(-1)?.clipboardPackets ?? "--"}
+                            </dd>
+                          </div>
+                        </dl>
+                      </div>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="settings-disclosure-row"
+                      aria-expanded={showDiagnostics}
+                      onClick={() => setShowDiagnostics((open) => !open)}
+                    >
+                      <div className="settings-row-label">
+                        <strong>{ui.settings.diagnosticsTitle}</strong>
+                        <span>{ui.settings.diagnosticsCopy}</span>
+                      </div>
+                      <span className="settings-disclosure-meta">
+                        <span className="settings-disclosure-pill">
+                          {diagnosticInfo?.peerCount ?? lanPeers.length}
+                        </span>
+                        <span
+                          className={`settings-disclosure-chevron ${
+                            showDiagnostics ? "open" : ""
+                          }`}
+                          aria-hidden="true"
+                        >
+                          ›
+                        </span>
+                      </span>
+                    </button>
+
+                    {showDiagnostics ? (
+                      <div className="settings-group-block">
+                        <div className="card-title-row">
+                          <span className="settings-subhead">
+                            {ui.settings.diagnostics}
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => void refreshDiagnostics()}
+                            disabled={isDiagnosticPending}
+                          >
+                            {isDiagnosticPending
+                              ? ui.common.refreshing
+                              : ui.common.refresh}
+                          </button>
+                        </div>
+                        <dl className="settings-kv-grid">
+                          <div>
+                            <dt>{ui.settings.peers}</dt>
+                            <dd>{diagnosticInfo?.peerCount ?? lanPeers.length}</dd>
+                          </div>
+                          <div>
+                            <dt>{ui.settings.logDirectory}</dt>
+                            <dd className="diagnostic-path">
+                              {diagnosticInfo?.logDir || "--"}
+                            </dd>
+                          </div>
+                        </dl>
+                        <div className="inline-actions" style={{ marginTop: 12 }}>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => void copyDiagnostics()}
+                            disabled={isDiagnosticPending}
+                          >
+                            {ui.settings.copyDiagnostics}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button compact-button"
+                            onClick={() => void handleOpenLogDirectory()}
+                            disabled={isDiagnosticPending || !isTauri()}
+                          >
+                            {ui.settings.openLogDirectory}
+                          </button>
+                          {machineRole === "server" || machineRole === "client" ? (
+                            <button
+                              type="button"
+                              className="secondary-button compact-button"
+                              onClick={() => void handleFetchClientLog()}
+                              disabled={isDiagnosticPending || !isTauri()}
+                            >
+                              {machineRole === "client"
+                                ? ui.settings.fetchServerLog
+                                : ui.settings.fetchClientLog}
+                            </button>
+                          ) : null}
+                        </div>
+                        {diagnosticMessage ? (
+                          <p
+                            className="muted-copy diagnostic-message"
+                            style={{ marginTop: 10 }}
+                          >
+                            {diagnosticMessage}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </section>
+              </div>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+        </div>
+      </div>
+
       {editingDevice ? <DeviceSettingsModal key={editingDevice.id} device={editingDevice} language={language}
         onClose={() => setEditingDevice(null)}
-        onSave={(pointerSpeed, scrollSpeed, invertScroll) => saveModalLayout(current => {
+        onSave={(pointerSpeed, scrollSpeed, invertScroll, macAddress) => saveModalLayout(current => {
           if (!current.devices.some(device => device.id === editingDevice.id)) throw new Error(language === "cn" ? "设备已移除。" : "Device no longer available.");
-          return { ...current, devices: current.devices.map(device => device.id === editingDevice.id ? { ...device, pointerSpeed, scrollSpeed, invertScroll } : device) };
+          return { ...current, devices: current.devices.map(device => device.id === editingDevice.id ? { ...device, pointerSpeed, scrollSpeed, invertScroll, macAddress } : device) };
         })}
         onRepair={() => { setEditingDevice(null); void handleRepairDevice(editingDevice); }}
         onRemove={() => { handleRemoveDevice(editingDevice.id); setEditingDevice(null); }}
@@ -3850,56 +6016,6 @@ function App() {
         </div>
       ) : null}
 
-      <footer className="app-footer">
-        <span className="footer-copy">
-          <span>
-            Copyright © 2026{" "}
-            <a
-              href={REPOSITORY_URL}
-              className="footer-link-button"
-              title={REPOSITORY_URL}
-              target="_blank"
-              rel="noreferrer"
-              onClick={(event) => {
-                event.preventDefault();
-                openRepository();
-              }}
-            >
-              KVMFlow
-            </a>
-            {" · "}
-            <a
-              href={UPSTREAM_URL}
-              className="footer-link-button"
-              title={UPSTREAM_URL}
-              target="_blank"
-              rel="noreferrer"
-              onClick={(event) => {
-                event.preventDefault();
-                openUpstream();
-              }}
-            >
-              {ui.common.basedOnUpstream}
-            </a>
-          </span>
-          <span>v{appVersion}</span>
-        </span>
-        <a
-          href={REPOSITORY_URL}
-          className="footer-icon-button"
-          title={REPOSITORY_URL}
-          target="_blank"
-          rel="noreferrer"
-          aria-label={ui.common.github}
-          onClick={(event) => {
-            event.preventDefault();
-            openRepository();
-          }}
-        >
-          <GitHubIcon />
-        </a>
-      </footer>
-
       {isScanningLan ? (
         <div className="scan-modal-backdrop" role="presentation">
           <div className="scan-modal">
@@ -4008,7 +6124,19 @@ function normalizeEdgeSwitchHotkeyInput(value: string) {
   return normalized.length === 0 ? "alt+shift+k" : normalized;
 }
 
-function renderHotkeyTags(displayHotkey: string, platform = "") {
+function renderHotkeyTags(
+  displayHotkey: string,
+  platform = "",
+  language: AppLanguage = "cn",
+) {
+  if (displayHotkey.trim().toLowerCase() === "disabled") {
+    return (
+      <span className="hotkey-unset">
+        {language === "cn" ? "点击设置" : "Click to set"}
+      </span>
+    );
+  }
+
   const parts = displayHotkey
     .split("+")
     .map((part) => part.trim())
@@ -4016,9 +6144,10 @@ function renderHotkeyTags(displayHotkey: string, platform = "") {
 
   return (
     <span className="hotkey-tag-list">
-      {parts.map((part) => (
-        <span className="hotkey-tag" key={part}>
-          {hotkeyTagLabel(part, platform)}
+      {parts.map((part, index) => (
+        <span className="hotkey-tag-group" key={`${part}-${index}`}>
+          {index > 0 ? <span className="hotkey-plus">+</span> : null}
+          <span className="hotkey-tag">{hotkeyTagLabel(part, platform)}</span>
         </span>
       ))}
     </span>
@@ -4079,44 +6208,15 @@ function formatZoom(value: number) {
 }
 
 function shouldOfferPermissionRelaunch(message: string) {
-  return ["辅助功能", "输入监控", "Accessibility", "Input Monitoring"].some(
-    (keyword) => message.includes(keyword),
-  );
-}
-
-/** The KVMFlow mark: the app icon's two screens and the pointer crossing
- *  between them (assets/brand/kvmflow-icon.svg). */
-function BrandMark() {
-  return (
-    <svg className="brand-mark" viewBox="0 0 36 36" aria-hidden="true" focusable="false">
-      <defs>
-        <linearGradient id="kvmflow-mark" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#22d3ee" />
-          <stop offset="1" stopColor="#6366f1" />
-        </linearGradient>
-      </defs>
-      <rect width="36" height="36" rx="9" fill="url(#kvmflow-mark)" />
-      <rect x="7" y="10" width="9.5" height="16" rx="2" fill="#ffffff" />
-      <rect x="19.5" y="10" width="9.5" height="16" rx="2" fill="#ffffff" fillOpacity="0.6" />
-      <path d="M9 17.1h8.6v-3.3l7.4 4.2-7.4 4.2v-3.3H9z" fill="#1e1b4b" />
-    </svg>
-  );
-}
-
-function GitHubIcon() {
-  return (
-    <svg
-      className="github-icon"
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path
-        fill="currentColor"
-        d="M12 .5A11.5 11.5 0 0 0 8.36 22.9c.58.11.79-.25.79-.56v-2.18c-3.22.7-3.9-1.37-3.9-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.57-.29-5.27-1.28-5.27-5.72 0-1.26.45-2.3 1.19-3.11-.12-.29-.52-1.48.11-3.07 0 0 .98-.31 3.18 1.19a10.96 10.96 0 0 1 5.78 0c2.2-1.5 3.17-1.19 3.17-1.19.64 1.59.24 2.78.12 3.07.74.81 1.18 1.85 1.18 3.11 0 4.45-2.71 5.43-5.29 5.72.42.36.79 1.07.79 2.16v3.17c0 .31.21.68.8.56A11.5 11.5 0 0 0 12 .5Z"
-      />
-    </svg>
-  );
+  return [
+    "辅助功能",
+    "输入监控",
+    "屏幕录制",
+    "Accessibility",
+    "Input Monitoring",
+    "Screen Recording",
+    "ScreenCapture",
+  ].some((keyword) => message.includes(keyword));
 }
 
 function RestartIcon() {
@@ -4196,6 +6296,54 @@ function WindowCloseIcon() {
         stroke="currentColor"
         strokeLinecap="round"
       />
+    </svg>
+  );
+}
+
+function SidebarLayoutIcon() {
+  return (
+    <svg className="sidebar-svg-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.5" y="4" width="6.5" height="9.5" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <rect x="11" y="5.5" width="6.5" height="8" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M5.75 16.5h8.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function SidebarDevicesIcon() {
+  return (
+    <svg className="sidebar-svg-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.5" y="4" width="11" height="8" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <rect x="14.5" y="6.5" width="3" height="9.5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M5.5 15.5h5.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function SidebarDisplayExtendIcon() {
+  return (
+    <svg className="sidebar-svg-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.5" y="4.5" width="9.5" height="8" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <rect x="13.5" y="6" width="4" height="8.5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M5 15.5h5M8 8.5h7m-2-1.7 2 1.7-2 1.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function SidebarTransfersIcon() {
+  return (
+    <svg className="sidebar-svg-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M3 6.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.4 1.6h6A1.5 1.5 0 0 1 17 8.1v6.4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5V6.5Z" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M10 9.2v4.2m0-4.2-1.8 1.8M10 9.2l1.8 1.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function SidebarSettingsIcon() {
+  return (
+    <svg className="sidebar-svg-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="10" cy="10" r="2.7" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M10 3v1.8M10 15.2V17M3 10h1.8M15.2 10H17M5.05 5.05l1.27 1.27M13.68 13.68l1.27 1.27M14.95 5.05l-1.27 1.27M6.32 13.68l-1.27 1.27" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
     </svg>
   );
 }
@@ -4631,10 +6779,12 @@ function getBoardMetrics(
   boardSize: { width: number; height: number },
   zoom: number,
 ): BoardMetrics {
+  const maxFitScale = boardSize.width >= 1150 ? 0.28 : 0.2;
   const fitScale = Math.max(
     Math.min(
       (boardSize.width * BOARD_FILL_RATIO) / bounds.width,
       (boardSize.height * BOARD_FILL_RATIO) / bounds.height,
+      maxFitScale,
     ),
     0.01,
   );

@@ -285,6 +285,140 @@ static CLIPBOARD_PASTE_SENDER: OnceLock<ClipboardPasteSender> = OnceLock::new();
 static RUNTIME_TOGGLE_SENDER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static HOTKEY_RECORDING: AtomicBool = AtomicBool::new(false);
 static GLOBAL_TOGGLE_REGISTERED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_REMOTE_DEVICE_ID: Mutex<Option<String>> = Mutex::new(None);
+static DEVICE_SWITCH_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+static RETURN_LOCAL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn active_remote_device_id() -> Option<String> {
+    ACTIVE_REMOTE_DEVICE_ID
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+fn set_active_remote_device(device_id: Option<&str>) {
+    if let Ok(mut slot) = ACTIVE_REMOTE_DEVICE_ID.lock() {
+        *slot = device_id.map(str::to_string);
+    }
+}
+
+pub fn request_device_switch(device_id: &str) {
+    if let Ok(mut slot) = DEVICE_SWITCH_REQUEST.lock() {
+        *slot = Some(device_id.to_string());
+    }
+}
+
+pub fn request_return_to_local() {
+    RETURN_LOCAL_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[derive(Debug, Clone)]
+struct EdgeDwellGate {
+    device_id: String,
+    edge: Edge,
+    entered_at: Instant,
+    last_seen: Instant,
+}
+
+fn should_allow_edge_cross(
+    gate: &mut Option<EdgeDwellGate>,
+    device_id: &str,
+    edge: Edge,
+    delay_ms: u64,
+    now: Instant,
+) -> bool {
+    if delay_ms == 0 {
+        *gate = None;
+        return true;
+    }
+    let delay = Duration::from_millis(delay_ms);
+    let stale_gap = Duration::from_millis(260);
+    if let Some(current) = gate.as_mut() {
+        if current.device_id == device_id
+            && current.edge == edge
+            && now.saturating_duration_since(current.last_seen) <= stale_gap
+        {
+            current.last_seen = now;
+            if now.saturating_duration_since(current.entered_at) >= delay {
+                *gate = None;
+                return true;
+            }
+            return false;
+        }
+    }
+    *gate = Some(EdgeDwellGate {
+        device_id: device_id.to_string(),
+        edge,
+        entered_at: now,
+        last_seen: now,
+    });
+    false
+}
+
+fn edge_crossing_modifier_satisfied(required: &str, modifiers: HotkeyModifiers) -> bool {
+    match required {
+        "alt" => modifiers.alt,
+        "control" => modifiers.ctrl,
+        "meta" => modifiers.meta,
+        _ => true,
+    }
+}
+
+fn in_corner_deadzone(target: &InputTarget, x: f64, y: f64, deadzone_px: u32) -> bool {
+    if deadzone_px == 0 {
+        return false;
+    }
+    let dz = deadzone_px as f64;
+    let screen = &target.local_screen;
+    match target.edge {
+        Edge::Left | Edge::Right => {
+            if (screen.height as f64) <= dz * 3.0 {
+                return false;
+            }
+            let top = screen.y as f64;
+            let bottom = (screen.y + screen.height) as f64;
+            (y - top) < dz || (bottom - y) < dz
+        }
+        Edge::Top | Edge::Bottom => {
+            if (screen.width as f64) <= dz * 3.0 {
+                return false;
+            }
+            let left = screen.x as f64;
+            let right = (screen.x + screen.width) as f64;
+            (x - left) < dz || (right - x) < dz
+        }
+    }
+}
+
+fn is_system_shortcut_vk(key_code: u16, modifiers: HotkeyModifiers) -> bool {
+    // Ctrl + Alt + Del / Esc
+    if modifiers.ctrl && modifiers.alt && !modifiers.meta && matches!(key_code, 0x2E | 0x1B) {
+        return true;
+    }
+    // Alt + Tab / Alt + F4 / Alt + Space
+    if modifiers.alt && !modifiers.ctrl && !modifiers.meta && matches!(key_code, 0x09 | 0x73 | 0x20) {
+        return true;
+    }
+    // Cmd/Meta + Tab / Space / Q / H / M / ` (window switch) or Ctrl+Cmd+Q (macOS lock)
+    if modifiers.meta && matches!(key_code, 0x09 | 0x20 | 0x51 | 0x48 | 0x4D | 0xC0) {
+        return true;
+    }
+    false
+}
+
+fn should_keep_key_local(layout: &LayoutState, key_code: u16, modifiers: HotkeyModifiers) -> bool {
+    if layout
+        .local_only_hotkeys
+        .iter()
+        .any(|hotkey| hotkey_matches_vk(hotkey, key_code, modifiers))
+    {
+        return true;
+    }
+    if !layout.forward_system_shortcuts && is_system_shortcut_vk(key_code, modifiers) {
+        return true;
+    }
+    false
+}
 pub(crate) fn set_global_toggle_registered(registered: bool) { GLOBAL_TOGGLE_REGISTERED.store(registered, Ordering::Relaxed); }
 pub(crate) fn set_runtime_toggle_sender(sender: Box<dyn Fn() + Send + Sync>) { let _ = RUNTIME_TOGGLE_SENDER.set(sender); }
 pub(crate) fn set_hotkey_recording(recording: bool) { HOTKEY_RECORDING.store(recording, Ordering::Relaxed); }
@@ -869,6 +1003,7 @@ fn hotkey_key_to_windows_vk(key: &str) -> Option<u16> {
         "down" | "arrowdown" => 0x28,
         "left" | "arrowleft" => 0x25,
         "right" | "arrowright" => 0x27,
+        "delete" | "del" => 0x2E,
         _ => return None,
     })
 }
@@ -959,6 +1094,97 @@ fn request_screen_switch_from_point(
         return_point: current_point,
         current_screen,
         current_screen_id: target.screen_id.clone(),
+        x: remote_x,
+        y: remote_y,
+    })
+}
+
+fn request_device_switch_target(
+    device_id: &str,
+    layout_state: &Arc<Mutex<LayoutState>>,
+    native_layout: &LayoutState,
+    current_point: Option<(f64, f64)>,
+    remote_points: &Mutex<RemoteScreenPoints>,
+) -> Option<ActiveTarget> {
+    let Ok(layout) = layout_state.lock() else {
+        return None;
+    };
+    if layout.machine_role != "server" {
+        return None;
+    }
+    let targets = build_input_targets(&layout, native_layout);
+    let target = targets
+        .into_iter()
+        .find(|target| target.device_id == device_id)
+        .or_else(|| {
+            let local_device = layout.devices.iter().find(|device| device.role == "local")?;
+            let native_device = native_layout
+                .devices
+                .iter()
+                .find(|device| device.role == "local")
+                .or_else(|| native_layout.devices.first());
+            let layout_local_screen = local_device
+                .screens
+                .iter()
+                .find(|screen| screen.is_primary)
+                .or_else(|| local_device.screens.first())?;
+            let native_local_screen = native_device
+                .and_then(|device| {
+                    device
+                        .screens
+                        .iter()
+                        .find(|screen| screen.id == layout_local_screen.id)
+                })
+                .unwrap_or(layout_local_screen);
+            let native_local_screen = platform_native_screen(native_local_screen);
+
+            let device = layout.devices.iter().find(|device| {
+                device.id == device_id
+                    && device.role != "local"
+                    && device.online
+                    && device.input_ready
+                    && device.protocol_version == quic_transport::PROTOCOL_VERSION
+                    && !device.transport_public_key.trim().is_empty()
+            })?;
+            let remote_screen = device
+                .screens
+                .iter()
+                .find(|screen| screen.is_primary)
+                .or_else(|| device.screens.first())?
+                .clone();
+            let quic_port = normalize_quic_port(device.transport_port, device.quic_port);
+            Some(InputTarget {
+                device_id: device.id.clone(),
+                origin_device_id: crate::local_peer_from_layout(&layout).id,
+                cluster_id: layout.cluster_id.clone(),
+                pair_secret: layout.pair_secret.clone(),
+                target_addr: format!("{}:{}", device.host, quic_port),
+                target_platform: device.platform.clone(),
+                transport_public_key: device.transport_public_key.clone(),
+                protocol_version: device.protocol_version,
+                screen_id: peer_screen_id(device, &remote_screen),
+                local_screen: native_local_screen,
+                layout_local_screen: layout_local_screen.clone(),
+                remote_screen,
+                edge: Edge::Right,
+                modifier_map: target_modifier_map(&layout, &device.platform),
+                pointer_speed: sane_input_speed(device.pointer_speed),
+                scroll_speed: sane_input_speed(device.scroll_speed),
+                invert_scroll: device.invert_scroll,
+            })
+        })?;
+    drop(layout);
+
+    let (remote_x, remote_y) = remembered_remote_screen_point(remote_points, &target);
+    let mut current_screen = target.remote_screen.clone();
+    current_screen.id = target.screen_id.clone();
+    let current_screen_id = current_screen.id.clone();
+
+    Some(ActiveTarget {
+        target,
+        return_point: current_point,
+        current_screen,
+        current_screen_id,
         x: remote_x,
         y: remote_y,
     })
@@ -1315,6 +1541,8 @@ fn start_platform_capture(
             ),
             pending_edge_drop: Mutex::new(None),
             local_left_held: AtomicBool::new(false),
+            edge_dwell: Mutex::new(None),
+            local_passthru_vks: Mutex::new(Vec::new()),
         });
         let callback_context = Arc::clone(&context);
         let event_types = vec![
@@ -1491,6 +1719,7 @@ fn start_platform_capture(
         set_macos_warp_suppression_interval(MACOS_DEFAULT_WARP_SUPPRESSION_SECS);
         show_macos_cursor_if_needed(&context);
         context.remote_active.store(false, Ordering::Relaxed);
+        set_active_remote_device(None);
         clear_clipboard_target(&context.clipboard_target);
         clear_pending_edge_drop(&context);
     });
@@ -1575,6 +1804,7 @@ fn start_platform_capture(
             local_screen_points: Mutex::new(HashMap::new()),
             pending_drag_cross: Mutex::new(None),
             drag_arm_since: Mutex::new(None),
+            edge_dwell: Mutex::new(None),
         });
 
         if let Ok(mut current) = WINDOWS_CAPTURE_CONTEXT.lock() {
@@ -1920,6 +2150,7 @@ fn start_platform_capture(
         }
         if owns_context {
             context.remote_active.store(false, Ordering::Relaxed);
+            set_active_remote_device(None);
             crate::windows_drop_catcher::disarm();
             clear_clipboard_target(&context.clipboard_target);
         }
@@ -3401,6 +3632,8 @@ struct MacCaptureContext {
     /// The left button went down on this Mac before the pointer crossed; its
     /// release happens over the remote and must reach this Mac too.
     local_left_held: AtomicBool,
+    edge_dwell: Mutex<Option<EdgeDwellGate>>,
+    local_passthru_vks: Mutex<Vec<u16>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -3624,6 +3857,7 @@ struct WindowsCaptureContext {
     // hasn't caught within a short window, we cross normally so a drag can never
     // leave the cursor stuck at the edge. Reset on button-up.
     drag_arm_since: Mutex<Option<Instant>>,
+    edge_dwell: Mutex<Option<EdgeDwellGate>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -4319,6 +4553,19 @@ unsafe extern "system" fn windows_keyboard_proc(code: i32, wparam: usize, lparam
             }
             return 1;
         }
+        if remote {
+            let keep_local = context
+                .layout_state
+                .try_lock()
+                .ok()
+                .is_some_and(|layout| should_keep_key_local(&layout, key_code, modifiers));
+            if keep_local {
+                if let Ok(mut keys) = context.shortcut_keys.lock() {
+                    keys.deliver_local_down(key_code);
+                }
+                return next();
+            }
+        }
     }
     // The idle observer passes ordinary typing to Windows while sharing is off.
     let active = context.active.lock().ok();
@@ -4471,6 +4718,7 @@ fn release_windows_remote_control(context: &WindowsCaptureContext, clear_clipboa
     }
 
     context.remote_active.store(false, Ordering::Relaxed);
+    set_active_remote_device(None);
     context.just_crossed.store(false, Ordering::Relaxed);
     if let Ok(mut gate) = context.return_edge_gate.lock() { gate.reset(); }
     reset_mouse_move_timer(&context.last_mouse_move_sent);
@@ -4780,6 +5028,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
                 let point = local_hotkey_return_point(active_target);
                 *active = None;
                 context.remote_active.store(false, Ordering::Relaxed);
+                set_active_remote_device(None);
                 crate::windows_drop_catcher::disarm();
                 clear_clipboard_target(&context.clipboard_target);
                 reset_mouse_move_timer(&context.last_mouse_move_sent);
@@ -4817,12 +5066,60 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
     if crossing_return_cooldown_active(last_return, Instant::now()) {
         return false;
     }
+    let (cursor_locked, edge_delay_ms, edge_modifier, corner_deadzone_px) = context
+        .layout_state
+        .try_lock()
+        .ok()
+        .map(|layout| {
+            (
+                layout.cursor_locked,
+                layout.edge_crossing_delay_ms,
+                layout.edge_crossing_modifier.clone(),
+                layout.edge_corner_deadzone_px,
+            )
+        })
+        .unwrap_or((false, 0, "none".into(), 20));
+    if cursor_locked {
+        if let Ok(mut dwell) = context.edge_dwell.lock() {
+            *dwell = None;
+        }
+        return false;
+    }
     let targets = match context.targets.lock() {
         Ok(targets) => Arc::clone(&targets),
         Err(_) => return false,
     };
     let local_screens = local_device(&context.native_layout).map_or(&[][..], |device| &device.screens);
-    if let Some(active_target) = crossing_target(&targets, local_screens, x, y, dx, dy) {
+    let mut crossed_target = crossing_target(&targets, local_screens, x, y, dx, dy);
+    if let Some(ref candidate) = crossed_target {
+        let mods = context
+            .shortcut_keys
+            .lock()
+            .ok()
+            .map(|keys| HotkeyModifiers::from(keys.modifiers()))
+            .unwrap_or_default();
+        if in_corner_deadzone(&candidate.target, x, y, corner_deadzone_px)
+            || !edge_crossing_modifier_satisfied(&edge_modifier, mods)
+        {
+            if let Ok(mut dwell) = context.edge_dwell.lock() {
+                *dwell = None;
+            }
+            crossed_target = None;
+        } else if let Ok(mut dwell) = context.edge_dwell.lock() {
+            if !should_allow_edge_cross(
+                &mut dwell,
+                &candidate.target.device_id,
+                candidate.target.edge,
+                edge_delay_ms,
+                Instant::now(),
+            ) {
+                crossed_target = None;
+            }
+        }
+    } else if let Ok(mut dwell) = context.edge_dwell.lock() {
+        *dwell = None;
+    }
+    if let Some(active_target) = crossed_target {
         // RDP input is not flagged as injected, so the session is asked too.
         let rdp = unsafe {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
@@ -4884,6 +5181,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
         mark_mouse_move_sent(&context.last_mouse_move_sent);
         reset_remote_button_mask(&context.remote_button_mask);
         context.remote_active.store(true, Ordering::Relaxed);
+        set_active_remote_device(Some(&active_target.target.device_id));
         set_control_clipboard_target(
             &context.clipboard_target,
             &active_target,
@@ -5377,6 +5675,34 @@ fn handle_macos_event(
             let mac_code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
             if let Some(key_code) = mac_key_to_windows_vk(mac_code) {
                 let down = matches!(event_type, CGEventType::KeyDown);
+                if down {
+                    use core_graphics::event::CGEventFlags;
+                    let flags = event.get_flags();
+                    let modifiers = HotkeyModifiers {
+                        ctrl: flags.contains(CGEventFlags::CGEventFlagControl),
+                        alt: flags.contains(CGEventFlags::CGEventFlagAlternate),
+                        shift: flags.contains(CGEventFlags::CGEventFlagShift),
+                        meta: flags.contains(CGEventFlags::CGEventFlagCommand),
+                    };
+                    let keep_local = context
+                        .layout_state
+                        .try_lock()
+                        .ok()
+                        .is_some_and(|layout| should_keep_key_local(&layout, key_code, modifiers));
+                    if keep_local {
+                        if let Ok(mut held) = context.local_passthru_vks.lock() {
+                            if !held.contains(&key_code) {
+                                held.push(key_code);
+                            }
+                        }
+                        return CallbackResult::Keep;
+                    }
+                } else if let Ok(mut held) = context.local_passthru_vks.lock() {
+                    if let Some(pos) = held.iter().position(|code| *code == key_code) {
+                        held.remove(pos);
+                        return CallbackResult::Keep;
+                    }
+                }
                 let sent = send_packet(
                     &context.quic_transport,
                     &target,
@@ -5506,6 +5832,7 @@ fn handle_macos_mouse_move(
                 );
                 *active = None;
                 context.remote_active.store(false, Ordering::Relaxed);
+                set_active_remote_device(None);
                 context.just_crossed.store(false, Ordering::Relaxed);
                 context
                     .suppress_next_mouse_delta
@@ -5575,6 +5902,7 @@ fn handle_macos_mouse_move(
                     let point = local_hotkey_return_point(active_target);
                     *active = None;
                     context.remote_active.store(false, Ordering::Relaxed);
+                    set_active_remote_device(None);
                     context.just_crossed.store(false, Ordering::Relaxed);
                     context
                         .suppress_next_mouse_delta
@@ -5613,8 +5941,58 @@ fn handle_macos_mouse_move(
     if crossing_return_cooldown_active(last_return, Instant::now()) {
         return CallbackResult::Keep;
     }
+    let (cursor_locked, edge_delay_ms, edge_modifier, corner_deadzone_px) = context
+        .layout_state
+        .try_lock()
+        .ok()
+        .map(|layout| {
+            (
+                layout.cursor_locked,
+                layout.edge_crossing_delay_ms,
+                layout.edge_crossing_modifier.clone(),
+                layout.edge_corner_deadzone_px,
+            )
+        })
+        .unwrap_or((false, 0, "none".into(), 20));
+    if cursor_locked {
+        if let Ok(mut dwell) = context.edge_dwell.lock() {
+            *dwell = None;
+        }
+        return CallbackResult::Keep;
+    }
     let local_screens = local_device(&context.native_layout).map_or(&[][..], |device| &device.screens);
-    if let Some(active_target) = crossing_target(&targets, local_screens, location.x, location.y, dx, dy) {
+    let mut crossed_target = crossing_target(&targets, local_screens, location.x, location.y, dx, dy);
+    if let Some(ref candidate) = crossed_target {
+        use core_graphics::event::CGEventFlags;
+        let flags = event.get_flags();
+        let mods = HotkeyModifiers {
+            ctrl: flags.contains(CGEventFlags::CGEventFlagControl),
+            alt: flags.contains(CGEventFlags::CGEventFlagAlternate),
+            shift: flags.contains(CGEventFlags::CGEventFlagShift),
+            meta: flags.contains(CGEventFlags::CGEventFlagCommand),
+        };
+        if in_corner_deadzone(&candidate.target, location.x, location.y, corner_deadzone_px)
+            || !edge_crossing_modifier_satisfied(&edge_modifier, mods)
+        {
+            if let Ok(mut dwell) = context.edge_dwell.lock() {
+                *dwell = None;
+            }
+            crossed_target = None;
+        } else if let Ok(mut dwell) = context.edge_dwell.lock() {
+            if !should_allow_edge_cross(
+                &mut dwell,
+                &candidate.target.device_id,
+                candidate.target.edge,
+                edge_delay_ms,
+                Instant::now(),
+            ) {
+                crossed_target = None;
+            }
+        }
+    } else if let Ok(mut dwell) = context.edge_dwell.lock() {
+        *dwell = None;
+    }
+    if let Some(active_target) = crossed_target {
         if poster_pid != 0 {
             note_injected_crossing_refused(&format!("process {poster_pid}"));
             return CallbackResult::Keep;
@@ -5645,6 +6023,7 @@ fn handle_macos_mouse_move(
         reset_cursor_repin_timer(context);
         reset_remote_button_mask(&context.remote_button_mask);
         context.remote_active.store(true, Ordering::Relaxed);
+        set_active_remote_device(Some(&active_target.target.device_id));
         set_control_clipboard_target(
             &context.clipboard_target,
             &active_target,
@@ -6938,6 +7317,7 @@ fn enter_remote_target_macos(context: &MacCaptureContext, active_target: ActiveT
     reset_cursor_repin_timer(context);
     reset_remote_button_mask(&context.remote_button_mask);
     context.remote_active.store(true, Ordering::Relaxed);
+    set_active_remote_device(Some(&active_target.target.device_id));
     set_control_clipboard_target(
         &context.clipboard_target,
         &active_target,
@@ -6974,6 +7354,7 @@ fn return_to_local_macos(context: &MacCaptureContext) {
         &context.input_events,
     );
     context.remote_active.store(false, Ordering::Relaxed);
+    set_active_remote_device(None);
     context.just_crossed.store(false, Ordering::Relaxed);
     context
         .suppress_next_mouse_delta
@@ -7045,6 +7426,34 @@ fn macos_capture_loop_ms(remote_active: bool, main_window_visible: bool) -> u64 
 /// both the mouse-crossing path and the hotkey path stay in sync.
 #[cfg(target_os = "macos")]
 fn drain_switch_request_macos(context: &MacCaptureContext) {
+    if RETURN_LOCAL_REQUESTED.swap(false, Ordering::Relaxed) {
+        return_to_local_macos(context);
+    }
+    if let Some(target_device_id) = DEVICE_SWITCH_REQUEST
+        .lock()
+        .ok()
+        .and_then(|mut req| req.take())
+    {
+        let current_remote_id = active_remote_device_id();
+        if current_remote_id.as_deref() == Some(target_device_id.as_str()) {
+            return_to_local_macos(context);
+            return;
+        }
+        if current_remote_id.is_some() {
+            return_to_local_macos(context);
+        }
+        let current_point = macos_current_cursor_location().map(|point| (point.x, point.y));
+        if let Some(active_target) = request_device_switch_target(
+            &target_device_id,
+            &context.layout_state,
+            &context.native_layout,
+            current_point,
+            remote_screen_points(),
+        ) {
+            enter_remote_target_macos(context, active_target);
+        }
+        return;
+    }
     let direction = match context.switch_request.lock() {
         Ok(mut req) => req.take(),
         Err(_) => return,
@@ -7098,6 +7507,69 @@ fn drain_switch_request_macos(context: &MacCaptureContext) {
 
 #[cfg(target_os = "windows")]
 fn drain_switch_request_windows(context: &WindowsCaptureContext) {
+    if RETURN_LOCAL_REQUESTED.swap(false, Ordering::Relaxed) {
+        let point = context.active.lock().ok().and_then(|mut active| {
+            let taken = active.take()?;
+            remember_remote_screen_point(remote_screen_points(), &taken);
+            Some((local_hotkey_return_point(&taken), taken.target))
+        });
+        if let Some((point, target)) = point {
+            context.remote_active.store(false, Ordering::Relaxed);
+            set_active_remote_device(None);
+            release_forwarded_keys_windows(context, &target);
+            release_remote_buttons(&context.quic_transport, &target, &context.remote_button_mask, &context.layout_state, &context.input_events);
+            show_windows_cursor_if_needed(context);
+            set_windows_cursor(point.0.round() as i32, point.1.round() as i32);
+        }
+    }
+    if let Some(target_device_id) = DEVICE_SWITCH_REQUEST
+        .lock()
+        .ok()
+        .and_then(|mut req| req.take())
+    {
+        let current_remote_id = active_remote_device_id();
+        if current_remote_id.as_deref() == Some(target_device_id.as_str()) {
+            RETURN_LOCAL_REQUESTED.store(true, Ordering::Relaxed);
+            return;
+        }
+        let current_point = windows_current_cursor_point();
+        if let Some(active_target) = request_device_switch_target(
+            &target_device_id,
+            &context.layout_state,
+            &context.native_layout,
+            current_point,
+            remote_screen_points(),
+        ) {
+            release_shortcut_inputs_windows(context);
+            let anchor = windows_remote_anchor_point(&active_target);
+            hide_windows_cursor_if_needed(context);
+            set_windows_cursor(anchor.0.round() as i32, anchor.1.round() as i32);
+            if send_remote_mouse_move(
+                &context.quic_transport,
+                &active_target,
+                &context.layout_state,
+                &context.input_events,
+            ) {
+                context.remote_active.store(true, Ordering::Relaxed);
+                set_active_remote_device(Some(&active_target.target.device_id));
+                set_control_clipboard_target(
+                    &context.clipboard_target,
+                    &active_target,
+                    &context.layout_state,
+                );
+                if let Ok(mut active) = context.active.lock() {
+                    *active = Some(active_target);
+                }
+                if let Ok(mut anchor_state) = context.anchor.lock() {
+                    *anchor_state = Some(anchor);
+                }
+                context.just_crossed.store(false, Ordering::Relaxed);
+            } else {
+                show_windows_cursor_if_needed(context);
+            }
+        }
+        return;
+    }
     let direction = match context.switch_request.lock() {
         Ok(mut req) => req.take(),
         Err(_) => return,
@@ -7131,6 +7603,7 @@ fn drain_switch_request_windows(context: &WindowsCaptureContext) {
                 &context.input_events,
             ) {
                 context.remote_active.store(true, Ordering::Relaxed);
+                set_active_remote_device(Some(&active_target.target.device_id));
                 set_control_clipboard_target(
                     &context.clipboard_target,
                     &active_target,
@@ -9967,6 +10440,7 @@ mod tests {
                     pointer_speed: 1.0,
                     scroll_speed: 1.0,
                     invert_scroll: false,
+                    mac_address: String::new(),
                     id: "local-device".into(),
                     name: "Local".into(),
                     platform: "macos".into(),
@@ -9988,6 +10462,7 @@ mod tests {
                     pointer_speed: 1.0,
                     scroll_speed: 1.0,
                     invert_scroll: false,
+                    mac_address: String::new(),
                     id: "peer-device".into(),
                     name: "Client".into(),
                     platform: "windows".into(),
@@ -10038,6 +10513,14 @@ mod tests {
             modifier_map: crate::default_modifier_map(),
             edge_switch_hotkey: crate::default_edge_switch_hotkey(),
             screen_switch_hotkeys: crate::ScreenSwitchHotkeys::default(),
+            cursor_locked: false,
+            edge_crossing_delay_ms: 0,
+            edge_crossing_modifier: crate::default_edge_crossing_modifier(),
+            forward_system_shortcuts: true,
+            local_only_hotkeys: Vec::new(),
+            prevent_sleep: false,
+            edge_corner_deadzone_px: 0,
+            auto_pause_fullscreen: false,
         }
     }
 
@@ -10049,6 +10532,7 @@ mod tests {
             pointer_speed: 1.0,
             scroll_speed: 1.0,
             invert_scroll: false,
+            mac_address: String::new(),
             id: "peer-device".into(),
             name: "Client".into(),
             platform: "windows".into(),
@@ -12014,5 +12498,60 @@ mod tests {
         let targets = build_input_targets(&layout, &layout);
 
         assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn edge_dwell_gate_waits_for_delay_and_modifier() {
+        let t0 = Instant::now();
+        let mut gate = None;
+        assert!(should_allow_edge_cross(&mut gate, "peer", Edge::Right, 0, t0));
+        assert!(!should_allow_edge_cross(&mut gate, "peer", Edge::Right, 120, t0));
+        assert!(!should_allow_edge_cross(
+            &mut gate,
+            "peer",
+            Edge::Right,
+            120,
+            t0 + Duration::from_millis(80)
+        ));
+        assert!(should_allow_edge_cross(
+            &mut gate,
+            "peer",
+            Edge::Right,
+            120,
+            t0 + Duration::from_millis(130)
+        ));
+        assert!(edge_crossing_modifier_satisfied("none", HotkeyModifiers::default()));
+        assert!(!edge_crossing_modifier_satisfied("alt", HotkeyModifiers::default()));
+        assert!(edge_crossing_modifier_satisfied(
+            "alt",
+            HotkeyModifiers { alt: true, ..Default::default() }
+        ));
+    }
+
+    #[test]
+    fn local_only_and_system_shortcut_filtering_respects_config() {
+        let mut layout = layout_for_target_tests();
+        let cmd_tab = HotkeyModifiers { meta: true, ..Default::default() };
+        assert!(!should_keep_key_local(&layout, 0x09, cmd_tab));
+        layout.forward_system_shortcuts = false;
+        assert!(should_keep_key_local(&layout, 0x09, cmd_tab));
+        layout.forward_system_shortcuts = true;
+        layout.local_only_hotkeys = vec!["meta+shift+4".into()];
+        assert!(should_keep_key_local(
+            &layout,
+            0x34,
+            HotkeyModifiers { meta: true, shift: true, ..Default::default() }
+        ));
+    }
+
+    #[test]
+    fn edge_corner_deadzone_blocks_screen_corners() {
+        let layout = layout_for_target_tests();
+        let target = &build_input_targets(&layout, &layout)[0];
+        // Vertical edge (Right): y near top (5) or bottom (1075) is in 20px deadzone
+        assert!(in_corner_deadzone(target, 1919.0, 5.0, 20));
+        assert!(in_corner_deadzone(target, 1919.0, 1075.0, 20));
+        assert!(!in_corner_deadzone(target, 1919.0, 500.0, 20));
+        assert!(!in_corner_deadzone(target, 1919.0, 5.0, 0));
     }
 }

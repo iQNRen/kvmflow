@@ -47,8 +47,27 @@ const MAX_HEALTH_PEERS: usize = 64;
 // in-flight count so a burst cannot spawn unbounded copies of a 48MB write.
 const MAX_CONCURRENT_STREAMS: usize = 8;
 
+pub(crate) const RAW_STREAM_MAGIC: &[u8; 12] = b"KVMFSTREAM01";
+
 type DatagramHandler = Arc<dyn Fn(Vec<u8>, SocketAddr) + Send + Sync + 'static>;
 type StreamHandler = Arc<dyn Fn(Vec<u8>, SocketAddr) -> bool + Send + Sync + 'static>;
+pub(crate) type RawStreamHandler = Arc<
+    dyn Fn(
+            quinn::SendStream,
+            quinn::RecvStream,
+            SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+pub(crate) type RawStreamRunner = Box<
+    dyn FnOnce(
+            quinn::SendStream,
+            quinn::RecvStream,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send,
+>;
 
 #[derive(Clone, Debug)]
 pub struct PeerEndpoint {
@@ -183,10 +202,37 @@ impl TransportHandle {
         Ok(ready)
     }
 
+    pub fn active_peer_rtts_ms(&self) -> HashMap<String, u32> {
+        let mut rtts = HashMap::new();
+        let Ok(map) = self.connections.lock() else {
+            return rtts;
+        };
+        for (key, slot) in map.iter() {
+            if let ConnectionSlot::Ready(connection) = slot {
+                if connection.close_reason().is_some() {
+                    continue;
+                }
+                let ms = (connection.rtt().as_secs_f64() * 1000.0).round().max(1.0) as u32;
+                rtts.insert(key.requested_addr.clone(), ms);
+                rtts.insert(connection.remote_address().ip().to_string(), ms);
+            }
+        }
+        rtts
+    }
+
     pub fn send_stream_expect_ack(
         &self,
         peer: PeerEndpoint,
         payload: Vec<u8>,
+    ) -> Result<(), String> {
+        self.send_stream_expect_ack_with_timeout(peer, payload, None)
+    }
+
+    pub fn send_stream_expect_ack_with_timeout(
+        &self,
+        peer: PeerEndpoint,
+        payload: Vec<u8>,
+        min_ack_timeout: Option<Duration>,
     ) -> Result<(), String> {
         if payload.len() > MAX_STREAM_BYTES {
             return Err(format!(
@@ -201,18 +247,49 @@ impl TransportHandle {
             ));
         }
 
-        let deadline = stream_send_timeout(payload.len()) + Duration::from_secs(1);
+        let min_ack = min_ack_timeout.unwrap_or_default();
+        let deadline = stream_send_timeout(payload.len())
+            .max(min_ack + Duration::from_secs(6))
+            + Duration::from_secs(1);
         let (result_tx, result_rx) = mpsc::channel();
         self.commands
             .send(TransportCommand::SendStream {
                 peer,
                 payload,
+                min_ack_timeout,
                 result: result_tx,
             })
             .map_err(|_| "QUIC transport is stopped".to_string())?;
         result_rx
             .recv_timeout(deadline)
             .map_err(|_| "QUIC stream send timed out".to_string())?
+    }
+
+    /// Runs a long-lived continuous bi-directional stream (identified by `RAW_STREAM_MAGIC`)
+    /// directly on the QUIC runtime without buffering whole files in memory.
+    pub fn run_raw_stream(
+        &self,
+        peer: PeerEndpoint,
+        runner: RawStreamRunner,
+    ) -> Result<(), String> {
+        if peer_fast_fail_active(&self.peer_health, &peer.addr) {
+            return Err(format!(
+                "QUIC peer {} unreachable ({DATAGRAM_FAIL_THRESHOLD}+ consecutive failures)",
+                peer.addr
+            ));
+        }
+
+        let (result_tx, result_rx) = mpsc::channel();
+        self.commands
+            .send(TransportCommand::RunRawStream {
+                peer,
+                runner,
+                result: result_tx,
+            })
+            .map_err(|_| "QUIC transport is stopped".to_string())?;
+        result_rx
+            .recv()
+            .map_err(|_| "QUIC transport stopped during raw stream".to_string())?
     }
 
     pub fn shutdown(&self) {
@@ -238,6 +315,12 @@ enum TransportCommand {
     SendStream {
         peer: PeerEndpoint,
         payload: Vec<u8>,
+        min_ack_timeout: Option<Duration>,
+        result: mpsc::Sender<Result<(), String>>,
+    },
+    RunRawStream {
+        peer: PeerEndpoint,
+        runner: RawStreamRunner,
         result: mpsc::Sender<Result<(), String>>,
     },
     Shutdown {
@@ -258,7 +341,23 @@ pub fn start(
     on_datagram: DatagramHandler,
     on_stream: StreamHandler,
 ) -> Result<TransportHandle, String> {
-    start_inner(preferred_port, identity_dir, on_datagram, Some(on_stream))
+    start_inner(preferred_port, identity_dir, on_datagram, Some(on_stream), None)
+}
+
+pub fn start_with_raw_stream(
+    preferred_port: u16,
+    identity_dir: PathBuf,
+    on_datagram: DatagramHandler,
+    on_stream: StreamHandler,
+    on_raw_stream: RawStreamHandler,
+) -> Result<TransportHandle, String> {
+    start_inner(
+        preferred_port,
+        identity_dir,
+        on_datagram,
+        Some(on_stream),
+        Some(on_raw_stream),
+    )
 }
 
 pub fn start_datagram_only(
@@ -266,7 +365,7 @@ pub fn start_datagram_only(
     identity_dir: PathBuf,
     on_datagram: DatagramHandler,
 ) -> Result<TransportHandle, String> {
-    start_inner(preferred_port, identity_dir, on_datagram, None)
+    start_inner(preferred_port, identity_dir, on_datagram, None, None)
 }
 
 fn start_inner(
@@ -274,6 +373,7 @@ fn start_inner(
     identity_dir: PathBuf,
     on_datagram: DatagramHandler,
     on_stream: Option<StreamHandler>,
+    on_raw_stream: Option<RawStreamHandler>,
 ) -> Result<TransportHandle, String> {
     // Load (or create-and-persist) this machine's transport identity *before*
     // spawning the runtime thread so a stable public key is reused across
@@ -309,6 +409,7 @@ fn start_inner(
                 command_rx,
                 on_datagram,
                 on_stream,
+                on_raw_stream,
                 loop_health,
                 loop_connections,
                 ready_tx,
@@ -347,12 +448,14 @@ enum ConnectionSlot {
 
 type ConnectionMap = Arc<Mutex<HashMap<PeerKey, ConnectionSlot>>>;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_transport(
     preferred_port: u16,
     identity: TransportIdentity,
     mut commands: tokio_mpsc::UnboundedReceiver<TransportCommand>,
     on_datagram: DatagramHandler,
     on_stream: Option<StreamHandler>,
+    on_raw_stream: Option<RawStreamHandler>,
     health: HealthMap,
     connections: ConnectionMap,
     ready_tx: mpsc::Sender<Result<ReadyTransport, String>>,
@@ -374,7 +477,7 @@ async fn run_transport(
     };
 
     let _ = ready_tx.send(Ok(ReadyTransport { port, public_key }));
-    spawn_accept_loop(endpoint.clone(), on_datagram, on_stream);
+    spawn_accept_loop(endpoint.clone(), on_datagram, on_stream, on_raw_stream);
 
     // The command loop must never await network progress: one dead peer's 2s
     // connect timeout or one 48MB stream write would stall every queued input
@@ -382,6 +485,7 @@ async fn run_transport(
     // Datagrams go out synchronously on established connections; connection
     // establishment and stream sends run in spawned tasks.
     let stream_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
+    let raw_stream_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
     let mut shutdown_ack = None;
     while let Some(command) = commands.recv().await {
         match command {
@@ -391,6 +495,7 @@ async fn run_transport(
             TransportCommand::SendStream {
                 peer,
                 payload,
+                min_ack_timeout,
                 result,
             } => {
                 let Ok(permit) = Arc::clone(&stream_slots).try_acquire_owned() else {
@@ -405,15 +510,48 @@ async fn run_transport(
                 tokio::spawn(async move {
                     // Cancel stalled writes too, not just the caller's wait for
                     // an answer, so timed-out transfers release their buffers.
-                    let deadline = stream_send_timeout(payload.len());
+                    let deadline = stream_send_timeout(payload.len())
+                        .max(min_ack_timeout.unwrap_or_default() + Duration::from_secs(6));
                     let peer_addr = peer.addr.clone();
                     let payload_bytes = payload.len();
                     let outcome = tokio::time::timeout(
                         deadline,
-                        send_stream_task(&endpoint, &connections, &health, peer, payload),
+                        send_stream_task(
+                            &endpoint,
+                            &connections,
+                            &health,
+                            peer,
+                            payload,
+                            min_ack_timeout,
+                        ),
                     ).await.unwrap_or_else(|_| Err("QUIC stream send timed out".into()));
                     if let Err(error) = &outcome {
                         log::warn!("QUIC stream send failed peer={peer_addr} bytes={payload_bytes}: {error}");
+                    }
+                    let _ = result.send(outcome);
+                    drop(permit);
+                });
+            }
+            TransportCommand::RunRawStream {
+                peer,
+                runner,
+                result,
+            } => {
+                let Ok(permit) = Arc::clone(&raw_stream_slots).try_acquire_owned() else {
+                    let _ = result.send(Err(format!(
+                        "QUIC file stream queue is full ({MAX_CONCURRENT_STREAMS} in flight)"
+                    )));
+                    continue;
+                };
+                let endpoint = endpoint.clone();
+                let connections = Arc::clone(&connections);
+                let health = Arc::clone(&health);
+                tokio::spawn(async move {
+                    let peer_addr = peer.addr.clone();
+                    let outcome =
+                        run_raw_stream_task(&endpoint, &connections, &health, peer, runner).await;
+                    if let Err(error) = &outcome {
+                        log::warn!("QUIC raw stream failed peer={peer_addr}: {error}");
                     }
                     let _ = result.send(outcome);
                     drop(permit);
@@ -598,6 +736,8 @@ fn tuned_transport_config() -> quinn::TransportConfig {
     // them afterwards; a small queue drops the oldest instead.
     transport.datagram_send_buffer_size(16 * 1024);
     transport.datagram_receive_buffer_size(Some(64 * 1024));
+    transport.stream_receive_window((4 * 1024 * 1024_u32).into());
+    transport.receive_window((8 * 1024 * 1024_u32).into());
     transport
 }
 
@@ -701,8 +841,10 @@ fn spawn_accept_loop(
     endpoint: Endpoint,
     on_datagram: DatagramHandler,
     on_stream: Option<StreamHandler>,
+    on_raw_stream: Option<RawStreamHandler>,
 ) {
     let stream_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
+    let raw_stream_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let remote = incoming.remote_address();
@@ -713,14 +855,23 @@ fn spawn_accept_loop(
             }
             let on_datagram = Arc::clone(&on_datagram);
             let on_stream = on_stream.clone();
+            let on_raw_stream = on_raw_stream.clone();
             let stream_slots = Arc::clone(&stream_slots);
+            let raw_stream_slots = Arc::clone(&raw_stream_slots);
 
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(connection) => {
                         spawn_datagram_reader(connection.clone(), remote, on_datagram);
-                        if let Some(on_stream) = on_stream {
-                            spawn_stream_reader(connection, remote, on_stream, stream_slots);
+                        if on_stream.is_some() || on_raw_stream.is_some() {
+                            spawn_stream_reader(
+                                connection,
+                                remote,
+                                on_stream,
+                                on_raw_stream,
+                                stream_slots,
+                                raw_stream_slots,
+                            );
                         }
                     }
                     Err(error) => {
@@ -754,26 +905,103 @@ fn spawn_datagram_reader(
     });
 }
 
+async fn read_stream_prefix(
+    recv: &mut quinn::RecvStream,
+    max_len: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut prefix = Vec::with_capacity(max_len);
+    let mut eof = false;
+    while prefix.len() < max_len {
+        let mut buf = [0_u8; 16];
+        let want = max_len - prefix.len();
+        match recv.read(&mut buf[..want]).await {
+            Ok(Some(0)) => continue,
+            Ok(Some(n)) => prefix.extend_from_slice(&buf[..n]),
+            Ok(None) => {
+                eof = true;
+                break;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok((prefix, eof))
+}
+
 fn spawn_stream_reader(
     connection: quinn::Connection,
     remote: SocketAddr,
-    on_stream: StreamHandler,
+    on_stream: Option<StreamHandler>,
+    on_raw_stream: Option<RawStreamHandler>,
     stream_slots: Arc<tokio::sync::Semaphore>,
+    raw_stream_slots: Arc<tokio::sync::Semaphore>,
 ) {
     tokio::spawn(async move {
         loop {
             match connection.accept_bi().await {
                 Ok((mut send, mut recv)) => {
-                    let Ok(permit) = Arc::clone(&stream_slots).try_acquire_owned() else {
-                        let _ = recv.stop(0_u32.into());
-                        let _ = send.reset(0_u32.into());
-                        continue;
-                    };
-                    let on_stream = Arc::clone(&on_stream);
+                    let on_stream = on_stream.clone();
+                    let on_raw_stream = on_raw_stream.clone();
+                    let stream_slots = Arc::clone(&stream_slots);
+                    let raw_stream_slots = Arc::clone(&raw_stream_slots);
                     tokio::spawn(async move {
-                        let payload = tokio::time::timeout(stream_send_timeout(MAX_STREAM_BYTES), recv.read_to_end(MAX_STREAM_BYTES))
-                            .await.map_err(|error| error.to_string())
-                            .and_then(|result| result.map_err(|error| error.to_string()));
+                        let prefix_result = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            read_stream_prefix(&mut recv, RAW_STREAM_MAGIC.len()),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result);
+
+                        let (mut prefix, eof) = match prefix_result {
+                            Ok(pair) => pair,
+                            Err(error) => {
+                                log::warn!("QUIC stream prefix read failed from {remote}: {error}");
+                                return;
+                            }
+                        };
+
+                        if prefix.as_slice() == RAW_STREAM_MAGIC {
+                            let Some(on_raw_stream) = on_raw_stream else {
+                                let _ = recv.stop(0_u32.into());
+                                let _ = send.reset(0_u32.into());
+                                return;
+                            };
+                            let Ok(permit) = raw_stream_slots.try_acquire_owned() else {
+                                let _ = recv.stop(0_u32.into());
+                                let _ = send.reset(0_u32.into());
+                                return;
+                            };
+                            on_raw_stream(send, recv, remote).await;
+                            drop(permit);
+                            return;
+                        }
+
+                        let Some(on_stream) = on_stream else {
+                            let _ = recv.stop(0_u32.into());
+                            let _ = send.reset(0_u32.into());
+                            return;
+                        };
+                        let Ok(permit) = stream_slots.try_acquire_owned() else {
+                            let _ = recv.stop(0_u32.into());
+                            let _ = send.reset(0_u32.into());
+                            return;
+                        };
+                        let payload = if eof {
+                            Ok(prefix)
+                        } else {
+                            let remaining_budget = MAX_STREAM_BYTES.saturating_sub(prefix.len());
+                            tokio::time::timeout(
+                                stream_send_timeout(MAX_STREAM_BYTES),
+                                recv.read_to_end(remaining_budget),
+                            )
+                            .await
+                            .map_err(|error| error.to_string())
+                            .and_then(|result| result.map_err(|error| error.to_string()))
+                            .map(|rest| {
+                                prefix.extend_from_slice(&rest);
+                                prefix
+                            })
+                        };
                         match payload {
                             Ok(payload) => {
                                 // Clipboard tools, image decoding and file writes are blocking.
@@ -878,17 +1106,13 @@ fn send_datagram_nonblocking(
     });
 }
 
-/// Stream send running inside its own task: reuses a ready connection or
-/// dials one inline (a racing datagram dial at worst produces one redundant
-/// connection that is dropped on replacement — streams are rare).
-async fn send_stream_task(
+async fn get_or_establish_connection(
     endpoint: &Endpoint,
     connections: &ConnectionMap,
     health: &HealthMap,
-    peer: PeerEndpoint,
-    payload: Vec<u8>,
-) -> Result<(), String> {
-    let key = peer_key(&peer)?;
+    peer: &PeerEndpoint,
+) -> Result<(PeerKey, quinn::Connection), String> {
+    let key = peer_key(peer)?;
     let existing = {
         let Ok(map) = connections.lock() else {
             return Err("QUIC connection map is poisoned".into());
@@ -902,7 +1126,7 @@ async fn send_stream_task(
     };
     let connection = match existing {
         Some(connection) => connection,
-        None => match establish_connection(endpoint, &peer, &key).await {
+        None => match establish_connection(endpoint, peer, &key).await {
             Ok(connection) => {
                 if let Ok(mut map) = connections.lock() {
                     map.insert(key.clone(), ConnectionSlot::Ready(connection.clone()));
@@ -916,11 +1140,53 @@ async fn send_stream_task(
             }
         },
     };
+    Ok((key, connection))
+}
 
-    let result = send_stream_on_connection(connection.clone(), payload).await;
+/// Stream send running inside its own task: reuses a ready connection or
+/// dials one inline (a racing datagram dial at worst produces one redundant
+/// connection that is dropped on replacement — streams are rare).
+async fn send_stream_task(
+    endpoint: &Endpoint,
+    connections: &ConnectionMap,
+    health: &HealthMap,
+    peer: PeerEndpoint,
+    payload: Vec<u8>,
+    min_ack_timeout: Option<Duration>,
+) -> Result<(), String> {
+    let (key, connection) =
+        get_or_establish_connection(endpoint, connections, health, &peer).await?;
+
+    let result = send_stream_on_connection(connection.clone(), payload, min_ack_timeout).await;
     // A peer's `reject` or a slow ack says nothing about the link that input
     // datagrams share with this stream; evicting it here bounced the user back
     // to local control mid-session. Forget the connection only once it is dead.
+    if result.is_err() && connection.close_reason().is_some() {
+        forget_connection(connections, &key, &connection);
+    }
+    result
+}
+
+async fn run_raw_stream_task(
+    endpoint: &Endpoint,
+    connections: &ConnectionMap,
+    health: &HealthMap,
+    peer: PeerEndpoint,
+    runner: RawStreamRunner,
+) -> Result<(), String> {
+    let (key, connection) =
+        get_or_establish_connection(endpoint, connections, health, &peer).await?;
+    let (mut send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| format!("failed to open QUIC file stream: {error}"))?;
+    if let Err(error) = send.write_all(RAW_STREAM_MAGIC).await {
+        if connection.close_reason().is_some() {
+            forget_connection(connections, &key, &connection);
+        }
+        return Err(format!("failed to write QUIC file stream header: {error}"));
+    }
+    let result = runner(send, recv).await;
     if result.is_err() && connection.close_reason().is_some() {
         forget_connection(connections, &key, &connection);
     }
@@ -940,8 +1206,9 @@ fn forget_connection(connections: &ConnectionMap, key: &PeerKey, connection: &qu
 async fn send_stream_on_connection(
     connection: quinn::Connection,
     payload: Vec<u8>,
+    min_ack_timeout: Option<Duration>,
 ) -> Result<(), String> {
-    let ack_timeout = stream_ack_timeout(payload.len());
+    let ack_timeout = stream_ack_timeout(payload.len()).max(min_ack_timeout.unwrap_or_default());
     let (mut send, mut recv) = connection
         .open_bi()
         .await

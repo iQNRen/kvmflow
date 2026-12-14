@@ -165,6 +165,9 @@ pub(crate) fn spawn_monitor(
         while !stop.load(Ordering::Relaxed) {
             if let Ok(layout) = layout.try_lock() {
                 protection = layout.input_protection.clone();
+                if layout.auto_pause_fullscreen {
+                    protection.protect_fullscreen = true;
+                }
             }
             let remote = remote_active.load(Ordering::Relaxed);
             // Window/AX queries may block on another app. Keep them on this

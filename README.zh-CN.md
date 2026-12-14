@@ -21,6 +21,8 @@ KVMFlow 是 [MyKVM](https://github.com/XxMinor/mykvm) v0.9.16 的独立分支，
 ## 快速开始
 
 1. **两台机器都安装。** 每台装 KVMFlow 或 MyKVM 0.9.16 及以上版本。
+   - **Homebrew 安装（macOS，发布 Release DMG 后可用）：** `brew install --cask iqnren/kvmflow/kvmflow`
+   - **本地编译签名安装（macOS）：** `npm run mac:build-install`
 2. **选择角色。** 在要共享键鼠的那台机器上保持 **服务端**（默认）；在另一台的设置里切换为 **客户端**。
 3. **建立连接。** 同一局域网下两台会自动发现；否则打开 **设备**，输入对方地址（`IP` 或 `IP:端口`），点 **添加**。
 4. **配对。** 输入对方屏幕上显示的配对码。

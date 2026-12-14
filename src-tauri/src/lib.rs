@@ -48,6 +48,7 @@ mod updates;
 mod windows_service_install;
 #[cfg(target_os = "macos")]
 mod macos_cursor;
+mod secondary_display;
 mod quic_transport;
 pub mod shared_input;
 #[cfg(target_os = "windows")]
@@ -128,6 +129,10 @@ const CLIENT_LOG_TAIL_BYTES: u64 = 512 * 1024;
 const DRAG_CONTROL_FAILED: &str = "拖放控制失败";
 const FILE_TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
 const FILE_TRANSFER_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const STREAM_TRANSFER_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const STREAM_TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
+const STREAM_PART_RETENTION_SECS: u64 = 24 * 60 * 60;
+const STREAM_ABORT_PREFIX: &str = "stream-resume:";
 const LOG_MAX_FILE_SIZE_BYTES: u128 = 1024 * 1024;
 const AUTOSTART_ARG: &str = "--kvmflow-autostart";
 const QUIT_EXISTING_ARG: &str = "--kvmflow-quit-existing";
@@ -245,6 +250,8 @@ struct Device {
     scroll_speed: f64,
     #[serde(default)]
     invert_scroll: bool,
+    #[serde(default)]
+    mac_address: String,
 }
 
 /// Per-direction hotkeys for jumping between adjacent screens without moving
@@ -353,6 +360,22 @@ struct LayoutState {
     edge_switch_hotkey: String,
     #[serde(default)]
     screen_switch_hotkeys: ScreenSwitchHotkeys,
+    #[serde(default)]
+    cursor_locked: bool,
+    #[serde(default)]
+    edge_crossing_delay_ms: u64,
+    #[serde(default = "default_edge_crossing_modifier")]
+    edge_crossing_modifier: String,
+    #[serde(default = "default_true")]
+    forward_system_shortcuts: bool,
+    #[serde(default)]
+    local_only_hotkeys: Vec<String>,
+    #[serde(default)]
+    prevent_sleep: bool,
+    #[serde(default = "default_corner_deadzone_px")]
+    edge_corner_deadzone_px: u32,
+    #[serde(default)]
+    auto_pause_fullscreen: bool,
 }
 
 /// Cross-platform modifier remapping. Each field names the *logical* modifier
@@ -471,6 +494,20 @@ struct RuntimeStatus {
     privilege: PrivilegeStatus,
     input_service: InputServiceStatus,
     input_protection: input_guard::GuardStatus,
+    #[serde(default)]
+    peer_rtts: HashMap<String, u32>,
+    #[serde(default)]
+    active_target_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceivedTransferEntry {
+    name: String,
+    path: String,
+    size_bytes: u64,
+    is_dir: bool,
+    modified_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -578,6 +615,7 @@ struct IncomingFileTransfer {
     touched_ms: u64,
     temp_path: PathBuf,
     final_path: PathBuf,
+    writer: Option<std::io::BufWriter<fs::File>>,
     // ShareMouse-style drag: on finish, hand the completed file to the drag
     // placer (which drops it into the folder under the cursor on release)
     // instead of leaving it at final_path.
@@ -711,6 +749,7 @@ struct AppRuntime {
     screen_switch_request: Arc<Mutex<Option<input::SwitchDirection>>>,
     screen_switch_shortcuts: Mutex<ScreenSwitchHotkeys>,
     config_path: PathBuf,
+    sleep_inhibitor: Mutex<Option<std::process::Child>>,
     #[cfg(target_os = "windows")]
     input_service_network_lease: Mutex<Option<std::fs::File>>,
 }
@@ -765,6 +804,7 @@ impl AppRuntime {
             screen_switch_request: Arc::new(Mutex::new(None)),
             screen_switch_shortcuts: Mutex::new(empty_screen_switch_hotkeys()),
             config_path,
+            sleep_inhibitor: Mutex::new(None),
             #[cfg(target_os = "windows")]
             input_service_network_lease: Mutex::new(None),
         }
@@ -826,6 +866,10 @@ impl AppRuntime {
             }
         }
         runtime.input_protection = input_guard::snapshot(&self.input_guard);
+        let transport_handle = self.quic_transport_handle();
+        runtime.peer_rtts =
+            compute_peer_rtts(layout, &runtime.discovery.peers, transport_handle.as_ref());
+        runtime.active_target_device_id = input::active_remote_device_id();
 
         runtime
     }
@@ -999,13 +1043,51 @@ impl AppRuntime {
             false
         });
 
+        let layout_for_raw_stream = Arc::clone(&self.layout);
+        let app_handle_for_raw_stream = self.app_handle.clone();
+        let transport_packets_for_raw_stream = Arc::clone(&self.transport_packets);
+
+        let on_raw_stream: quic_transport::RawStreamHandler =
+            Arc::new(move |send, recv, _source| {
+                let layout = {
+                    let Ok(layout) = layout_for_raw_stream.lock() else {
+                        return Box::pin(async {});
+                    };
+                    layout.clone()
+                };
+                let app_handle = app_handle_for_raw_stream.clone();
+                let packets = Arc::clone(&transport_packets_for_raw_stream);
+                Box::pin(async move {
+                    let current_peer = local_peer_from_layout(&layout);
+                    let Ok(receive_root) = file_transfer_receive_root(&app_handle) else {
+                        log::warn!("raw file stream receive failed: could not resolve receive directory");
+                        return;
+                    };
+                    handle_raw_file_stream(
+                        send,
+                        recv,
+                        layout,
+                        current_peer.id,
+                        receive_root,
+                        Some(app_handle),
+                        packets,
+                    )
+                    .await;
+                })
+            });
+
         let identity_dir = self
             .config_path
             .parent()
             .map(|parent| parent.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let transport =
-            quic_transport::start(preferred_port, identity_dir, on_datagram, on_stream)?;
+        let transport = quic_transport::start_with_raw_stream(
+            preferred_port,
+            identity_dir,
+            on_datagram,
+            on_stream,
+            on_raw_stream,
+        )?;
         let mut stored = self
             .quic_transport
             .lock()
@@ -1569,6 +1651,23 @@ fn open_log_directory(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_macos_permission_settings(target: String) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let url = match target.as_str() {
+        "input_monitoring" | "listen_event" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        }
+        "screen_recording" | "screen_capture" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    };
+    open_external_url(url)
+}
+
+#[tauri::command]
 fn save_layout(
     layout: LayoutState,
     state: tauri::State<'_, AppRuntime>,
@@ -1609,6 +1708,15 @@ fn save_layout(
     sync_runtime_toggle_shortcut(&state.app_handle)?;
     sync_screen_switch_shortcuts(&state.app_handle)?;
     sync_clipboard_paste_shortcut(&state.app_handle)?;
+    if saved_layout.cursor_locked {
+        input::request_return_to_local();
+    }
+    let runtime_started = state
+        .runtime
+        .lock()
+        .map(|runtime| runtime.started)
+        .unwrap_or(false);
+    sync_sleep_inhibitor(state.inner(), runtime_started && saved_layout.prevent_sleep);
     let snapshot = state.snapshot();
     let _ = state.app_handle.emit(LAYOUT_STATE_EVENT, &snapshot);
     Ok(snapshot)
@@ -1755,6 +1863,9 @@ fn start_runtime_inner(state: &AppRuntime) -> Result<RuntimeStatus, String> {
     }
     let (capture, inject) = state.start_input(layout.clone());
     let clipboard = state.start_clipboard(layout.clone());
+    sync_sleep_inhibitor(state, layout.prevent_sleep);
+    let transport_handle = state.quic_transport_handle();
+    let peer_rtts = compute_peer_rtts(&layout, &discovery.peers, transport_handle.as_ref());
 
     let mut runtime = state
         .runtime
@@ -1772,6 +1883,8 @@ fn start_runtime_inner(state: &AppRuntime) -> Result<RuntimeStatus, String> {
         privilege: current_privilege_status(),
         input_service: current_input_service_status(),
         input_protection: Default::default(),
+        peer_rtts,
+        active_target_device_id: input::active_remote_device_id(),
     };
 
     Ok(runtime.clone())
@@ -1959,6 +2072,7 @@ fn ipv4_from_host_value(host_value: &str) -> Option<std::net::Ipv4Addr> {
 fn stop_runtime_inner(state: &AppRuntime) -> Result<RuntimeStatus, String> {
     state.stop_input();
     state.stop_clipboard();
+    sync_sleep_inhibitor(state, false);
     state.start_discovery()?;
 
     let mut runtime = state
@@ -2476,6 +2590,334 @@ fn wait_for_input_service_ready(state: &AppRuntime) -> Result<InputServiceStatus
         thread::sleep(Duration::from_millis(250));
     }
     Err(format!("Input service did not become ready after installation: {last_error}. Check C:\\ProgramData\\KVMFlow\\service.log."))
+}
+
+#[tauri::command]
+fn set_cursor_locked(
+    app: AppHandle,
+    locked: bool,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<AppStateSnapshot, String> {
+    {
+        let mut stored_layout = state
+            .layout
+            .lock()
+            .map_err(|_| "layout state lock poisoned".to_string())?;
+        stored_layout.cursor_locked = locked;
+        write_layout_to_disk(&state.config_path, &stored_layout)?;
+    }
+    if locked {
+        input::request_return_to_local();
+    }
+    let snapshot = state.snapshot();
+    let _ = app.emit(LAYOUT_STATE_EVENT, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn switch_to_device(
+    app: AppHandle,
+    device_id: String,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<(), String> {
+    let target_id = device_id.trim();
+    if target_id.is_empty() {
+        return Err("设备 ID 不能为空。".into());
+    }
+    let mut unlock_needed = false;
+    {
+        let mut layout = state
+            .layout
+            .lock()
+            .map_err(|_| "layout state lock poisoned".to_string())?;
+        if layout.machine_role != "server" {
+            return Err("当前为受控端模式，无法主动切换控制远端设备。".into());
+        }
+        let target_exists = layout
+            .devices
+            .iter()
+            .any(|device| device.id == target_id && device.role != "local");
+        if !target_exists {
+            return Err("未找到指定的远端设备。".into());
+        }
+        if layout.cursor_locked {
+            layout.cursor_locked = false;
+            unlock_needed = true;
+            let _ = write_layout_to_disk(&state.config_path, &layout);
+        }
+    }
+    let started = state
+        .runtime
+        .lock()
+        .map(|runtime| runtime.started)
+        .unwrap_or(false);
+    if !started {
+        let runtime = start_runtime_inner(state.inner())?;
+        notify_runtime_state_changed(&app, &runtime);
+    } else if unlock_needed {
+        let snapshot = state.snapshot();
+        let _ = app.emit(LAYOUT_STATE_EVENT, &snapshot);
+    }
+    input::request_device_switch(target_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn wake_device_wol(
+    device_id: Option<String>,
+    mac_address: Option<String>,
+    ip_hint: Option<String>,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<String, String> {
+    let layout = state.layout_snapshot();
+    let target_device = device_id
+        .as_deref()
+        .and_then(|id| layout.devices.iter().find(|device| device.id == id));
+
+    let resolved_ip = ip_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            target_device.and_then(|device| extract_ip_from_host_label(&device.host))
+        });
+
+    let explicit_mac = mac_address
+        .as_deref()
+        .map(normalize_mac_address)
+        .filter(|value| !value.is_empty());
+    let stored_mac = target_device
+        .map(|device| normalize_mac_address(&device.mac_address))
+        .filter(|value| !value.is_empty());
+    let arp_mac = resolved_ip
+        .as_deref()
+        .and_then(lookup_arp_mac_for_ip)
+        .map(|value| normalize_mac_address(&value))
+        .filter(|value| !value.is_empty());
+
+    let mac = explicit_mac.or(stored_mac).or(arp_mac).ok_or_else(|| {
+        "未找到该设备的 MAC 地址。请先在设备设置中填写 MAC 地址后再尝试远程唤醒。".to_string()
+    })?;
+
+    let packet = build_wol_magic_packet(&mac)?;
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|error| format!("创建网络唤醒套接字失败：{error}"))?;
+    socket
+        .set_broadcast(true)
+        .map_err(|error| format!("启用 UDP 广播失败：{error}"))?;
+
+    let mut sent_any = false;
+    let mut targets = vec!["255.255.255.255:9".to_string()];
+    if let Some(ip_str) = resolved_ip.as_deref() {
+        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+            let octets = ip.octets();
+            targets.push(format!("{}.{}.{}.255:9", octets[0], octets[1], octets[2]));
+            targets.push(format!("{ip}:9"));
+        }
+    }
+    for addr in targets {
+        if socket.send_to(&packet, &addr).is_ok() {
+            sent_any = true;
+        }
+    }
+    if !sent_any {
+        return Err("发送网络唤醒 (WoL) 广播包失败，请检查本地网络连接。".into());
+    }
+    Ok(mac)
+}
+
+#[tauri::command(async)]
+fn pick_files_for_transfer(pick_folders: Option<bool>) -> Result<Vec<String>, String> {
+    let folders = pick_folders.unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    {
+        let script = if folders {
+            r#"set chosen to choose folder with multiple selections allowed
+set out to ""
+repeat with itemRef in chosen
+    if out is not "" then set out to out & linefeed
+    set out to out & POSIX path of itemRef
+end repeat
+return out"#
+        } else {
+            r#"set chosen to choose file with multiple selections allowed
+set out to ""
+repeat with itemRef in chosen
+    if out is not "" then set out to out & linefeed
+    set out to out & POSIX path of itemRef
+end repeat
+return out"#
+        };
+        let output = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .map_err(|error| format!("打开系统文件选择器失败：{error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") {
+                return Ok(Vec::new());
+            }
+            return Err(format!("文件选择失败：{}", stderr.trim()));
+        }
+        let paths = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.trim().trim_end_matches('/').to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        return Ok(paths);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ps = if folders {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+        } else {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }"
+        };
+        let mut cmd = std::process::Command::new("powershell");
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x0800_0000);
+        let output = cmd
+            .args(["-NoProfile", "-STA", "-Command", ps])
+            .output()
+            .map_err(|error| format!("打开系统文件选择器失败：{error}"))?;
+        let paths = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        return Ok(paths);
+    }
+    #[allow(unreachable_code)]
+    Err("当前系统暂不支持原生文件选择器，请直接拖拽文件到窗口。".into())
+}
+
+#[tauri::command]
+fn open_transfers_directory(app: AppHandle) -> Result<String, String> {
+    let dir = file_transfer_receive_root(&app)?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("创建接收目录失败 {}: {error}", dir.display()))?;
+    open_external_path(&dir)?;
+    Ok(dir.display().to_string())
+}
+
+#[tauri::command]
+fn list_received_transfers(app: AppHandle) -> Result<Vec<ReceivedTransferEntry>, String> {
+    let dir = file_transfer_receive_root(&app)?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let read_dir = fs::read_dir(&dir)
+        .map_err(|error| format!("读取接收目录失败 {}: {error}", dir.display()))?;
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        entries.push(ReceivedTransferEntry {
+            name,
+            path: entry.path().display().to_string(),
+            size_bytes: if metadata.is_dir() { 0 } else { metadata.len() },
+            is_dir: metadata.is_dir(),
+            modified_ms,
+        });
+    }
+    entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    entries.truncate(40);
+    Ok(entries)
+}
+
+#[tauri::command]
+fn read_secondary_display_status(
+    state: tauri::State<'_, AppRuntime>,
+) -> secondary_display::SecondaryDisplayStatus {
+    let layout = state.layout_snapshot();
+    let ip = local_peer_from_layout(&layout).ip;
+    secondary_display::status(&ip)
+}
+
+#[tauri::command(async)]
+fn start_secondary_display(
+    app: AppHandle,
+    options: secondary_display::SecondaryDisplayOptions,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<secondary_display::SecondaryDisplayStatus, String> {
+    let layout = state.layout_snapshot();
+    let ip = local_peer_from_layout(&layout).ip;
+    let upload_dir = file_transfer_receive_root(&app).ok();
+    secondary_display::start(options, &ip, upload_dir)
+}
+
+#[tauri::command]
+fn stop_secondary_display(
+    state: tauri::State<'_, AppRuntime>,
+) -> secondary_display::SecondaryDisplayStatus {
+    let layout = state.layout_snapshot();
+    let ip = local_peer_from_layout(&layout).ip;
+    secondary_display::stop(&ip)
+}
+
+#[tauri::command]
+fn request_screen_capture_permission() -> bool {
+    secondary_display::screen_capture_permission_granted(true)
+}
+
+#[tauri::command]
+fn open_secondary_display_viewer(
+    app: AppHandle,
+    url: String,
+    title: Option<String>,
+    fullscreen: Option<bool>,
+) -> Result<(), String> {
+    let parsed: tauri::Url = url
+        .trim()
+        .parse()
+        .map_err(|error| format!("副屏连接地址无效：{error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("副屏地址必须以 http:// 或 https:// 开头。".into());
+    }
+    let window_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("KVMFlow 无线副屏");
+    if let Some(existing) = app.get_webview_window("secondary-display-viewer") {
+        let _ = existing.navigate(parsed);
+        let _ = existing.set_title(window_title);
+        if fullscreen.unwrap_or(false) {
+            let _ = existing.set_fullscreen(true);
+        }
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let mut builder = WebviewWindowBuilder::new(
+        &app,
+        "secondary-display-viewer",
+        WebviewUrl::External(parsed),
+    )
+    .title(window_title)
+    .inner_size(1280.0, 800.0)
+    .min_inner_size(640.0, 400.0)
+    .resizable(true);
+    if fullscreen.unwrap_or(false) {
+        builder = builder.fullscreen(true);
+    }
+    builder
+        .build()
+        .map_err(|error| format!("打开桌面副屏接收窗口失败：{error}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -3796,8 +4238,11 @@ pub fn run() {
                         privilege,
                         input_service,
                         input_protection: Default::default(),
+                        peer_rtts: HashMap::new(),
+                        active_target_device_id: None,
                     };
                 }
+                sync_sleep_inhibitor(&runtime_ref, layout.prevent_sleep);
             }
 
             #[cfg(target_os = "macos")]
@@ -3977,6 +4422,7 @@ pub fn run() {
             read_runtime_status,
             read_diagnostic_info,
             open_log_directory,
+            open_macos_permission_settings,
             save_layout,
             cancel_file_transfer,
             paste_remote_clipboard,
@@ -4002,6 +4448,17 @@ pub fn run() {
             install_input_service,
             uninstall_input_service,
             send_secure_attention,
+            set_cursor_locked,
+            switch_to_device,
+            wake_device_wol,
+            pick_files_for_transfer,
+            open_transfers_directory,
+            list_received_transfers,
+            read_secondary_display_status,
+            start_secondary_display,
+            stop_secondary_display,
+            request_screen_capture_permission,
+            open_secondary_display_viewer,
             send_files_to_device,
             fetch_client_log,
             request_client_update,
@@ -4028,6 +4485,7 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
+                let _ = secondary_display::stop("127.0.0.1");
                 if let Some(state) = app.try_state::<AppRuntime>() {
                     state.hand_off_network();
                 }
@@ -4257,13 +4715,23 @@ fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         return Ok(window);
     }
 
-    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("KVMFlow")
-        .inner_size(1040.0, 680.0)
-        .min_inner_size(880.0, 580.0)
+        .inner_size(900.0, 600.0)
+        .min_inner_size(780.0, 520.0)
         .resizable(true)
         .theme(Some(tauri::Theme::Dark))
-        .visible(false)
+        .visible(false);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+
+    let window = builder
         .build()
         .map_err(|error| format!("failed to create main window: {error}"))?;
 
@@ -4397,6 +4865,8 @@ fn default_runtime(layout: &LayoutState) -> RuntimeStatus {
             peers: Vec::new(),
         },
         pairing: idle_pairing_status(),
+        peer_rtts: HashMap::new(),
+        active_target_device_id: None,
     }
 }
 
@@ -5578,10 +6048,19 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         modifier_map: default_modifier_map(),
         edge_switch_hotkey: default_edge_switch_hotkey(),
         screen_switch_hotkeys: ScreenSwitchHotkeys::default(),
+        cursor_locked: false,
+        edge_crossing_delay_ms: 0,
+        edge_crossing_modifier: default_edge_crossing_modifier(),
+        forward_system_shortcuts: default_true(),
+        local_only_hotkeys: Vec::new(),
+        prevent_sleep: false,
+        edge_corner_deadzone_px: default_corner_deadzone_px(),
+        auto_pause_fullscreen: false,
         devices: vec![Device {
             pointer_speed: 1.0,
             scroll_speed: 1.0,
             invert_scroll: false,
+            mac_address: String::new(),
             id: device_id,
             name: local_device_name(),
             platform: current_platform().into(),
@@ -5632,6 +6111,14 @@ fn detect_fallback_layout() -> LayoutState {
         modifier_map: default_modifier_map(),
         edge_switch_hotkey: default_edge_switch_hotkey(),
         screen_switch_hotkeys: ScreenSwitchHotkeys::default(),
+        cursor_locked: false,
+        edge_crossing_delay_ms: 0,
+        edge_crossing_modifier: default_edge_crossing_modifier(),
+        forward_system_shortcuts: default_true(),
+        local_only_hotkeys: Vec::new(),
+        prevent_sleep: false,
+        edge_corner_deadzone_px: default_corner_deadzone_px(),
+        auto_pause_fullscreen: false,
     }
 }
 
@@ -5949,6 +6436,14 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         modifier_map: normalize_modifier_map(&saved_layout.modifier_map),
         edge_switch_hotkey: normalize_edge_switch_hotkey(&saved_layout.edge_switch_hotkey),
         screen_switch_hotkeys: saved_layout.screen_switch_hotkeys.clone(),
+        cursor_locked: saved_layout.cursor_locked,
+        edge_crossing_delay_ms: normalize_edge_crossing_delay_ms(saved_layout.edge_crossing_delay_ms),
+        edge_crossing_modifier: normalize_edge_crossing_modifier(&saved_layout.edge_crossing_modifier),
+        forward_system_shortcuts: saved_layout.forward_system_shortcuts,
+        local_only_hotkeys: normalize_local_only_hotkeys(saved_layout.local_only_hotkeys),
+        prevent_sleep: saved_layout.prevent_sleep,
+        edge_corner_deadzone_px: normalize_corner_deadzone_px(saved_layout.edge_corner_deadzone_px),
+        auto_pause_fullscreen: saved_layout.auto_pause_fullscreen,
     }
 }
 
@@ -6549,6 +7044,199 @@ fn default_clipboard_paste_hotkey() -> String { "disabled".into() }
 
 fn default_edge_switch_hotkey() -> String {
     "alt+shift+k".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_edge_crossing_modifier() -> String {
+    "none".into()
+}
+
+fn default_corner_deadzone_px() -> u32 {
+    20
+}
+
+fn normalize_corner_deadzone_px(px: u32) -> u32 {
+    match px {
+        0..=9 => 0,
+        10..=29 => 20,
+        _ => 40,
+    }
+}
+
+fn normalize_edge_crossing_delay_ms(delay: u64) -> u64 {
+    match delay {
+        0..=59 => 0,
+        60..=179 => 120,
+        _ => 240,
+    }
+}
+
+fn normalize_edge_crossing_modifier(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "alt" | "option" => "alt".into(),
+        "ctrl" | "control" => "control".into(),
+        "meta" | "cmd" | "command" | "win" => "meta".into(),
+        _ => "none".into(),
+    }
+}
+
+fn normalize_local_only_hotkeys(hotkeys: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in hotkeys {
+        let normalized = raw.trim().to_ascii_lowercase().replace(' ', "");
+        if normalized.is_empty()
+            || matches!(normalized.as_str(), "disabled" | "disable" | "off" | "none")
+            || out.contains(&normalized)
+        {
+            continue;
+        }
+        out.push(normalized);
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+fn normalize_mac_address(raw: &str) -> String {
+    let hex: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if hex.len() != 12 {
+        return String::new();
+    }
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| std::str::from_utf8(pair).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn build_wol_magic_packet(mac: &str) -> Result<[u8; 102], String> {
+    let normalized = normalize_mac_address(mac);
+    if normalized.is_empty() {
+        return Err("MAC 地址格式无效，示例格式：AA:BB:CC:DD:EE:FF".into());
+    }
+    let mut mac_bytes = [0_u8; 6];
+    for (idx, part) in normalized.split(':').enumerate() {
+        mac_bytes[idx] = u8::from_str_radix(part, 16)
+            .map_err(|_| "MAC 地址解析失败，请检查十六进制字符。".to_string())?;
+    }
+    let mut packet = [0xFF_u8; 102];
+    for chunk in packet[6..].chunks_exact_mut(6) {
+        chunk.copy_from_slice(&mac_bytes);
+    }
+    Ok(packet)
+}
+
+fn extract_ip_from_host_label(host: &str) -> Option<String> {
+    host.split('/')
+        .rev()
+        .map(str::trim)
+        .find(|part| !part.is_empty() && part.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
+}
+
+fn lookup_arp_mac_for_ip(ip: &str) -> Option<String> {
+    let clean = ip.trim();
+    if clean.parse::<std::net::IpAddr>().is_err() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("arp").args(["-n", clean]).output().ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for token in stdout.split_whitespace() {
+            let candidate = normalize_mac_address(token);
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("arp");
+        cmd.creation_flags(0x0800_0000);
+        let output = cmd.args(["-a", clean]).output().ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for token in stdout.split_whitespace() {
+            let candidate = normalize_mac_address(token);
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn compute_peer_rtts(
+    layout: &LayoutState,
+    peers: &[LanPeer],
+    transport: Option<&quic_transport::TransportHandle>,
+) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let Some(transport) = transport else {
+        return out;
+    };
+    let rtts = transport.active_peer_rtts_ms();
+    if rtts.is_empty() {
+        return out;
+    }
+    for peer in peers {
+        let port = if peer.quic_port > 0 { peer.quic_port } else { peer.transport_port };
+        let addr_key = format!("{}:{port}", peer.ip);
+        if let Some(ms) = rtts.get(&addr_key).or_else(|| rtts.get(&peer.ip)) {
+            out.insert(peer.id.clone(), *ms);
+            out.insert(peer.ip.clone(), *ms);
+        }
+    }
+    for device in &layout.devices {
+        if device.role == "local" || out.contains_key(&device.id) {
+            continue;
+        }
+        if let Some(ip) = extract_ip_from_host_label(&device.host) {
+            let port = if device.quic_port > 0 { device.quic_port } else { device.transport_port };
+            let addr_key = format!("{ip}:{port}");
+            if let Some(ms) = rtts.get(&addr_key).or_else(|| rtts.get(&ip)) {
+                out.insert(device.id.clone(), *ms);
+            }
+        }
+    }
+    out
+}
+
+fn sync_sleep_inhibitor(state: &AppRuntime, active: bool) {
+    let Ok(mut slot) = state.sleep_inhibitor.lock() else {
+        return;
+    };
+    if !active {
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return;
+    }
+    if let Some(child) = slot.as_mut() {
+        if let Ok(None) = child.try_wait() {
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        match std::process::Command::new("caffeinate")
+            .args(["-d", "-i", "-w", &pid])
+            .spawn()
+        {
+            Ok(child) => *slot = Some(child),
+            Err(error) => log::warn!("failed to start caffeinate sleep inhibitor: {error}"),
+        }
+    }
 }
 
 fn normalize_edge_switch_hotkey(value: &str) -> String {
@@ -7497,11 +8185,11 @@ fn collect_transfer_files(paths: &[String]) -> Result<Vec<TransferFile>, String>
         if !metadata.is_file() {
             return Err(format!("暂不支持传输文件夹或特殊文件：{}", path.display()));
         }
-        if metadata.len() > FILE_TRANSFER_MAX_FILE_BYTES {
+        if metadata.len() > STREAM_TRANSFER_MAX_FILE_BYTES {
             return Err(format!(
                 "{} 超过单文件上限 {}。",
                 path.display(),
-                format_bytes(FILE_TRANSFER_MAX_FILE_BYTES)
+                format_bytes(STREAM_TRANSFER_MAX_FILE_BYTES)
             ));
         }
         let name = transfer_file_name(&path)?;
@@ -7594,6 +8282,7 @@ fn send_transfer_file(
     }
 
     let job = transfer_jobs::TransferJob::new(transfer_id);
+    let resume_key = compute_file_resume_key(origin_id, file);
     let outcome = send_transfer_file_bytes(
         quic_transport,
         origin_id,
@@ -7601,14 +8290,20 @@ fn send_transfer_file(
         file,
         drop_mode,
         transfer_id,
+        &resume_key,
         reporter,
         &job,
         keep_going,
     );
     if outcome.is_err() {
+        let abort_id = if job.cancelled() {
+            format!("{STREAM_ABORT_PREFIX}{resume_key}")
+        } else {
+            transfer_id.to_string()
+        };
         let abort = file_transfer_packet(
             "abort",
-            transfer_id,
+            &abort_id,
             origin_id,
             target,
             &file.name,
@@ -7620,6 +8315,22 @@ fn send_transfer_file(
             file.bundle.is_some(),
         );
         let _ = send_file_transfer_packet(quic_transport, target, abort);
+        if job.cancelled() && abort_id != transfer_id {
+            let legacy_abort = file_transfer_packet(
+                "abort",
+                transfer_id,
+                origin_id,
+                target,
+                &file.name,
+                file.total_bytes,
+                0,
+                0,
+                Vec::new(),
+                drop_mode,
+                file.bundle.is_some(),
+            );
+            let _ = send_file_transfer_packet(quic_transport, target, legacy_abort);
+        }
     }
 
     if let Some(reporter) = reporter {
@@ -7636,6 +8347,91 @@ fn new_transfer_id(prefix: &str) -> String {
     format!("{prefix}-{}-{}", now_ms(), random_hex(8))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileStreamHeader {
+    protocol: String,
+    transfer_id: String,
+    resume_key: String,
+    origin_id: String,
+    target_id: String,
+    cluster_id: String,
+    pair_secret: String,
+    file_name: String,
+    total_bytes: u64,
+    #[serde(default)]
+    drop_to_desktop: bool,
+    #[serde(default)]
+    drag_drop: bool,
+    #[serde(default)]
+    client_log: bool,
+    #[serde(default)]
+    directory_bundle: bool,
+    #[serde(default)]
+    clipboard_transfer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileStreamResumeAck {
+    accepted: bool,
+    resume_offset: u64,
+    error: Option<String>,
+}
+
+fn file_modified_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn compute_file_resume_key(origin_id: &str, file: &TransferFile) -> String {
+    use ring::digest::{Context, SHA256};
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(origin_id.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(file.name.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(&file.total_bytes.to_le_bytes());
+    ctx.update(&file_modified_ms(&file.path).to_le_bytes());
+    let digest = ctx.finish();
+    digest.as_ref()[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn finish_ack_timeout(total_bytes: u64) -> Duration {
+    let extra_secs = (total_bytes / (4 * 1024 * 1024)).min(570);
+    Duration::from_secs(30 + extra_secs)
+}
+
+fn supports_raw_file_stream(
+    quic_transport: &quic_transport::TransportHandle,
+    origin_id: &str,
+    target: &FileTransferTarget,
+    file: &TransferFile,
+    drop_mode: DropMode,
+) -> bool {
+    let probe = file_transfer_packet(
+        "stream-probe",
+        "",
+        origin_id,
+        target,
+        &file.name,
+        0,
+        0,
+        0,
+        Vec::new(),
+        drop_mode,
+        file.bundle.is_some(),
+    );
+    send_file_transfer_packet(quic_transport, target, probe).is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_transfer_file_bytes(
     quic_transport: &quic_transport::TransportHandle,
@@ -7644,11 +8440,39 @@ fn send_transfer_file_bytes(
     file: &TransferFile,
     drop_mode: DropMode,
     transfer_id: &str,
+    resume_key: &str,
     reporter: Option<&FileTransferProgressReporter>,
     job: &transfer_jobs::TransferJob,
     keep_going: Option<&dyn Fn() -> bool>,
 ) -> Result<u64, String> {
     ensure_file_transfer_current(keep_going)?;
+
+    if drop_mode != DropMode::DragDrop
+        && (drop_mode != DropMode::Clipboard || file.total_bytes > FILE_TRANSFER_MAX_FILE_BYTES)
+        && supports_raw_file_stream(quic_transport, origin_id, target, file, drop_mode)
+    {
+        return send_transfer_file_stream(
+            quic_transport,
+            origin_id,
+            target,
+            file,
+            drop_mode,
+            transfer_id,
+            resume_key,
+            reporter,
+            job,
+            keep_going,
+        );
+    }
+
+    if file.total_bytes > FILE_TRANSFER_MAX_FILE_BYTES {
+        return Err(format!(
+            "{} 超过旧版协议上限 {}，请升级对端 KVMFlow 后传输。",
+            file.name,
+            format_bytes(FILE_TRANSFER_MAX_FILE_BYTES)
+        ));
+    }
+
     let mut packet_count = 0_u64;
 
     send_file_transfer_packet(
@@ -7718,7 +8542,7 @@ fn send_transfer_file_bytes(
     }
 
     ensure_file_transfer_current(keep_going)?;
-    send_file_transfer_packet(
+    send_file_transfer_packet_with_timeout(
         quic_transport,
         target,
         file_transfer_packet(
@@ -7734,20 +8558,194 @@ fn send_transfer_file_bytes(
             drop_mode,
             file.bundle.is_some(),
         ),
+        Some(finish_ack_timeout(file.total_bytes)),
     )?;
     packet_count += 1;
 
     Ok(packet_count)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn send_transfer_file_stream(
+    quic_transport: &quic_transport::TransportHandle,
+    origin_id: &str,
+    target: &FileTransferTarget,
+    file: &TransferFile,
+    drop_mode: DropMode,
+    transfer_id: &str,
+    resume_key: &str,
+    reporter: Option<&FileTransferProgressReporter>,
+    job: &transfer_jobs::TransferJob,
+    keep_going: Option<&dyn Fn() -> bool>,
+) -> Result<u64, String> {
+    let header = FileStreamHeader {
+        protocol: if drop_mode == DropMode::Clipboard {
+            CLIPBOARD_FILES_PROTOCOL
+        } else {
+            FILE_TRANSFER_PROTOCOL
+        }
+        .into(),
+        transfer_id: transfer_id.into(),
+        resume_key: resume_key.into(),
+        origin_id: origin_id.into(),
+        target_id: target.device_id.clone(),
+        cluster_id: target.cluster_id.clone(),
+        pair_secret: target.pair_secret.clone(),
+        file_name: file.name.clone(),
+        total_bytes: file.total_bytes,
+        drop_to_desktop: drop_mode == DropMode::Desktop,
+        drag_drop: drop_mode == DropMode::DragDrop,
+        client_log: drop_mode == DropMode::ClientLog,
+        directory_bundle: file.bundle.is_some(),
+        clipboard_transfer: drop_mode == DropMode::Clipboard,
+    };
+
+    let peer = quic_transport.peer(
+        target.addr.clone(),
+        target.transport_public_key.clone(),
+        target.protocol_version,
+    );
+    let file_path = file.path.clone();
+    let total_bytes = file.total_bytes;
+    let cancel_flag = job.cancel_flag();
+    let keep_going_flag = keep_going.map(|guard| guard());
+    if keep_going_flag == Some(false) {
+        return Err("文件传输已取消。".into());
+    }
+    let progress_tx = reporter.map(|rep| {
+        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        let app = rep.app.clone();
+        let target_name = rep.target_name.to_string();
+        let file_index = rep.file_index;
+        let file_count = rep.file_count;
+        let file_clone = file.clone();
+        let transfer_id_owned = transfer_id.to_string();
+        thread::spawn(move || {
+            let reporter = FileTransferProgressReporter {
+                app: &app,
+                target_name: &target_name,
+                file_index,
+                file_count,
+            };
+            while let Ok(sent) = rx.recv() {
+                reporter.emit(&transfer_id_owned, &file_clone, sent, false, None);
+            }
+        });
+        tx
+    });
+
+    let runner: quic_transport::RawStreamRunner = Box::new(move |mut send, mut recv| {
+        Box::pin(async move {
+            write_framed_msgpack(&mut send, &header)
+                .await
+                .map_err(|error| format!("文件传输失败: {error}"))?;
+
+            let ack: FileStreamResumeAck = tokio::time::timeout(
+                Duration::from_secs(15),
+                read_framed_msgpack(&mut recv, 64 * 1024),
+            )
+            .await
+            .map_err(|_| "文件传输失败: 等待对端响应超时".to_string())?
+            .map_err(|error| format!("文件传输失败: {error}"))?;
+
+            if !ack.accepted {
+                return Err(format!(
+                    "文件传输失败: {}",
+                    ack.error.unwrap_or_else(|| "对端拒绝接收文件".into())
+                ));
+            }
+
+            let mut offset = ack.resume_offset.min(total_bytes);
+            if let Some(tx) = &progress_tx {
+                let _ = tx.send(offset);
+            }
+
+            if offset < total_bytes {
+                use std::io::Seek;
+                let mut file_handle = fs::File::open(&file_path)
+                    .map_err(|error| format!("无法打开文件 {}: {error}", file_path.display()))?;
+                file_handle
+                    .seek(std::io::SeekFrom::Start(offset))
+                    .map_err(|error| format!("定位文件偏移失败: {error}"))?;
+
+                let mut buffer = vec![0_u8; STREAM_TRANSFER_CHUNK_BYTES];
+                let mut last_progress = Instant::now();
+                while offset < total_bytes {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = send.reset(0_u32.into());
+                        return Err("传输已取消。".into());
+                    }
+                    let read = tokio::task::block_in_place(|| file_handle.read(&mut buffer))
+                        .map_err(|error| format!("读取文件 {} 失败: {error}", file_path.display()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        send.write_all(&buffer[..read]),
+                    )
+                    .await
+                    .map_err(|_| "文件传输失败: 发送数据块超时".to_string())?
+                    .map_err(|error| format!("文件传输失败: {error}"))?;
+
+                    offset = offset.saturating_add(read as u64);
+                    if let Some(tx) = &progress_tx {
+                        if last_progress.elapsed()
+                            >= Duration::from_millis(FILE_TRANSFER_PROGRESS_INTERVAL_MS)
+                        {
+                            let _ = tx.send(offset);
+                            last_progress = Instant::now();
+                        }
+                    }
+                }
+            }
+
+            send.finish()
+                .map_err(|error| format!("文件传输失败: {error}"))?;
+
+            let finalize_timeout = finish_ack_timeout(total_bytes);
+            let final_ack = tokio::time::timeout(finalize_timeout, recv.read_to_end(64))
+                .await
+                .map_err(|_| "文件传输失败: 等待对端落盘确认超时".to_string())?
+                .map_err(|error| format!("文件传输失败: {error}"))?;
+
+            if final_ack != b"ok" {
+                return Err(format!(
+                    "文件传输失败: {}",
+                    String::from_utf8_lossy(&final_ack)
+                ));
+            }
+            Ok(())
+        })
+    });
+
+    quic_transport.run_raw_stream(peer, runner)?;
+    Ok(1)
+}
+
 #[tauri::command]
 fn cancel_file_transfer(transfer_id: String) -> bool { transfer_jobs::cancel(&transfer_id) }
 
-fn abort_incoming_file_transfer(packet: FileTransferPacket, transfers: &Arc<Mutex<HashMap<String, IncomingFileTransfer>>>) -> bool {
+fn abort_incoming_file_transfer(
+    packet: FileTransferPacket,
+    transfers: &Arc<Mutex<HashMap<String, IncomingFileTransfer>>>,
+    receive_root: &Path,
+) -> bool {
+    if let Some(resume_key) = packet.transfer_id.strip_prefix(STREAM_ABORT_PREFIX) {
+        if let Some(file_name) = sanitize_transfer_file_name(&packet.file_name) {
+            let safe_key = sanitize_transfer_id(resume_key);
+            let part_path = receive_root.join(format!(".kvmflow-stream-{safe_key}-{file_name}.part"));
+            let _ = fs::remove_file(part_path);
+        }
+        return true;
+    }
     let Ok(mut transfers) = transfers.lock() else { return false; };
     let Some(transfer) = transfers.get(&packet.transfer_id) else { return true; };
     if transfer.origin_id != packet.origin_id || transfer.target_id != packet.target_id { return false; }
-    if let Some(transfer) = transfers.remove(&packet.transfer_id) { let _ = fs::remove_file(transfer.temp_path); }
+    if let Some(mut transfer) = transfers.remove(&packet.transfer_id) {
+        transfer.writer.take();
+        let _ = fs::remove_file(transfer.temp_path);
+    }
     true
 }
 
@@ -7848,6 +8846,15 @@ fn send_file_transfer_packet(
     target: &FileTransferTarget,
     packet: FileTransferPacket,
 ) -> Result<(), String> {
+    send_file_transfer_packet_with_timeout(quic_transport, target, packet, None)
+}
+
+fn send_file_transfer_packet_with_timeout(
+    quic_transport: &quic_transport::TransportHandle,
+    target: &FileTransferTarget,
+    packet: FileTransferPacket,
+    min_ack_timeout: Option<Duration>,
+) -> Result<(), String> {
     let payload = encode_wire_packet(&packet)?;
     let peer = quic_transport.peer(
         target.addr.clone(),
@@ -7855,7 +8862,7 @@ fn send_file_transfer_packet(
         target.protocol_version,
     );
     quic_transport
-        .send_stream_expect_ack(peer, payload)
+        .send_stream_expect_ack_with_timeout(peer, payload, min_ack_timeout)
         .map_err(|error| format!("文件传输失败: {error}"))
 }
 
@@ -8323,6 +9330,24 @@ mod drag_place {
     }
 }
 
+fn resolve_file_transfer_drop_root(
+    app: &AppHandle,
+    receive_root: &Path,
+    client_log: bool,
+    drag_drop: bool,
+    drop_to_desktop: bool,
+) -> Option<PathBuf> {
+    if client_log {
+        client_log_dir(app).ok()
+    } else if drag_drop {
+        Some(receive_root.join(".kvmflow-drag-staging"))
+    } else if drop_to_desktop {
+        app.path().desktop_dir().ok()
+    } else {
+        None
+    }
+}
+
 fn handle_file_transfer_packet(
     payload: &[u8],
     layout: &LayoutState,
@@ -8337,27 +9362,21 @@ fn handle_file_transfer_packet(
         log::warn!("file transfer receive failed: could not resolve receive directory");
         return false;
     };
-    // Where the file finalizes:
-    //  - drag_drop → a hidden staging dir; the real placement (into the folder
-    //    under the cursor, or Desktop) happens when the drag is released.
-    //  - drop_to_desktop → straight onto the Desktop.
-    //  - otherwise → the transfers folder (None here).
-    let drop_root = if packet.client_log {
-        client_log_dir(app).ok()
-    } else if packet.drag_drop {
-        Some(receive_root.join(".kvmflow-drag-staging"))
-    } else if packet.drop_to_desktop {
-        app.path().desktop_dir().ok()
-    } else {
-        None
-    };
-    handle_decoded_file_transfer_packet(
+    let drop_root = resolve_file_transfer_drop_root(
+        app,
+        &receive_root,
+        packet.client_log,
+        packet.drag_drop,
+        packet.drop_to_desktop,
+    );
+    handle_decoded_file_transfer_packet_with_caps(
         packet,
         layout,
         local_peer_id,
         transfers,
         &receive_root,
         drop_root.as_deref(),
+        true,
     )
 }
 
@@ -8627,9 +9646,17 @@ fn handle_file_transfer_packet_with_root(
     let Some(packet) = decode_wire_packet::<FileTransferPacket>(payload) else {
         return false;
     };
-    handle_decoded_file_transfer_packet(packet, layout, local_peer_id, transfers, receive_root, None)
+    handle_decoded_file_transfer_packet(
+        packet,
+        layout,
+        local_peer_id,
+        transfers,
+        receive_root,
+        None,
+    )
 }
 
+#[cfg(test)]
 fn handle_decoded_file_transfer_packet(
     packet: FileTransferPacket,
     layout: &LayoutState,
@@ -8637,6 +9664,26 @@ fn handle_decoded_file_transfer_packet(
     transfers: &Arc<Mutex<HashMap<String, IncomingFileTransfer>>>,
     receive_root: &Path,
     drop_root: Option<&Path>,
+) -> bool {
+    handle_decoded_file_transfer_packet_with_caps(
+        packet,
+        layout,
+        local_peer_id,
+        transfers,
+        receive_root,
+        drop_root,
+        false,
+    )
+}
+
+fn handle_decoded_file_transfer_packet_with_caps(
+    packet: FileTransferPacket,
+    layout: &LayoutState,
+    local_peer_id: &str,
+    transfers: &Arc<Mutex<HashMap<String, IncomingFileTransfer>>>,
+    receive_root: &Path,
+    drop_root: Option<&Path>,
+    supports_raw_stream: bool,
 ) -> bool {
     if packet.protocol != FILE_TRANSFER_PROTOCOL && packet.protocol != CLIPBOARD_FILES_PROTOCOL {
         return false;
@@ -8651,7 +9698,12 @@ fn handle_decoded_file_transfer_packet(
         return true;
     }
     if packet.protocol == CLIPBOARD_FILES_PROTOCOL && !layout.clipboard_sync { return false; }
-    if packet.kind == "directory-probe" || packet.kind == "clipboard-probe" { return true; }
+    if packet.kind == "directory-probe"
+        || packet.kind == "clipboard-probe"
+        || (supports_raw_stream && packet.kind == "stream-probe")
+    {
+        return true;
+    }
 
     // A file that belongs to an active native drag session feeds that session's
     // in-memory stream (read by the OLE drop target) instead of landing on disk.
@@ -8670,7 +9722,7 @@ fn handle_decoded_file_transfer_packet(
         "start" => start_incoming_file_transfer(packet, transfers, receive_root, drop_root),
         "chunk" => append_incoming_file_transfer_chunk(packet, transfers),
         "finish" => finish_incoming_file_transfer(packet, transfers),
-        "abort" => abort_incoming_file_transfer(packet, transfers),
+        "abort" => abort_incoming_file_transfer(packet, transfers, receive_root),
         _ => false,
     }
 }
@@ -8724,9 +9776,10 @@ fn start_incoming_file_transfer(
         return false;
     }
 
-    if fs::File::create(&temp_path).is_err() {
+    let Ok(file) = fs::File::create(&temp_path) else {
         return false;
-    }
+    };
+    let writer = std::io::BufWriter::with_capacity(FILE_TRANSFER_CHUNK_BYTES, file);
 
     // A ShareMouse-style drag: hold the file for release-time placement.
     #[cfg(target_os = "macos")]
@@ -8746,6 +9799,7 @@ fn start_incoming_file_transfer(
         touched_ms: now_ms(),
         temp_path,
         final_path,
+        writer: Some(writer),
         staged: packet.drag_drop,
     };
 
@@ -8787,10 +9841,13 @@ fn append_incoming_file_transfer_chunk(
         return false;
     }
 
-    let write_result = fs::OpenOptions::new()
-        .append(true)
-        .open(&transfer.temp_path)
-        .and_then(|mut file| file.write_all(&packet.data));
+    let write_result = match transfer.writer.as_mut() {
+        Some(writer) => writer.write_all(&packet.data),
+        None => fs::OpenOptions::new()
+            .append(true)
+            .open(&transfer.temp_path)
+            .and_then(|mut file| file.write_all(&packet.data)),
+    };
     if let Err(error) = write_result {
         log::warn!("file transfer chunk write failed: {error}");
         return false;
@@ -8811,11 +9868,11 @@ fn finish_incoming_file_transfer(
     if !packet.data.is_empty() {
         return false;
     }
-    let (temp_path, mut final_path, file_name, total_bytes, staged, directory_bundle) = {
-        let Ok(transfers) = transfers.lock() else {
+    let (temp_path, mut final_path, file_name, total_bytes, staged, directory_bundle, writer) = {
+        let Ok(mut transfers) = transfers.lock() else {
             return false;
         };
-        let Some(transfer) = transfers.get(&packet.transfer_id) else {
+        let Some(transfer) = transfers.get_mut(&packet.transfer_id) else {
             return false;
         };
         if packet.origin_id != transfer.origin_id
@@ -8837,8 +9894,17 @@ fn finish_incoming_file_transfer(
             transfer.total_bytes,
             transfer.staged,
             transfer.directory_bundle,
+            transfer.writer.take(),
         )
     };
+
+    if let Some(mut writer) = writer {
+        if let Err(error) = writer.flush() {
+            log::warn!("file transfer flush failed: {error}");
+            return false;
+        }
+        drop(writer);
+    }
 
     // The staging dir and the final dir can sit on different volumes (e.g. a
     // redirected Desktop), where rename fails — fall back to copy + delete.
@@ -8873,11 +9939,16 @@ fn finish_incoming_file_transfer(
     }
 }
 
-fn file_transfer_packet_authorized(layout: &LayoutState, packet: &FileTransferPacket) -> bool {
+fn file_transfer_fields_authorized(
+    layout: &LayoutState,
+    cluster_id: &str,
+    pair_secret: &str,
+    origin_id: &str,
+) -> bool {
     if layout.cluster_id.trim().is_empty()
         || layout.pair_secret.trim().is_empty()
-        || packet.cluster_id != layout.cluster_id
-        || packet.pair_secret != layout.pair_secret
+        || cluster_id != layout.cluster_id
+        || pair_secret != layout.pair_secret
     {
         return false;
     }
@@ -8886,10 +9957,304 @@ fn file_transfer_packet_authorized(layout: &LayoutState, packet: &FileTransferPa
         return layout
             .paired_controllers
             .iter()
-            .any(|controller| controller.id == packet.origin_id);
+            .any(|controller| controller.id == origin_id);
     }
 
     true
+}
+
+fn file_transfer_packet_authorized(layout: &LayoutState, packet: &FileTransferPacket) -> bool {
+    file_transfer_fields_authorized(
+        layout,
+        &packet.cluster_id,
+        &packet.pair_secret,
+        &packet.origin_id,
+    )
+}
+
+async fn write_framed_msgpack<T: Serialize>(
+    send: &mut quinn::SendStream,
+    value: &T,
+) -> Result<(), String> {
+    let bytes = encode_wire_packet(value)?;
+    let len = u32::try_from(bytes.len()).map_err(|_| "frame too large".to_string())?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    send.write_all(&bytes)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn read_framed_msgpack<T: for<'de> Deserialize<'de>>(
+    recv: &mut quinn::RecvStream,
+    max_len: usize,
+) -> Result<T, String> {
+    let mut len_buf = [0_u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|error| error.to_string())?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(format!("invalid frame length {len}"));
+    }
+    let mut payload = vec![0_u8; len];
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|error| error.to_string())?;
+    decode_wire_packet::<T>(&payload).ok_or_else(|| "invalid framed packet".to_string())
+}
+
+fn cleanup_stale_stream_parts(receive_root: &Path) {
+    let Ok(entries) = fs::read_dir(receive_root) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(STREAM_PART_RETENTION_SECS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(".kvmflow-stream-") || !name.ends_with(".part") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > cutoff)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+async fn handle_raw_file_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    layout: LayoutState,
+    local_peer_id: String,
+    receive_root: PathBuf,
+    app: Option<AppHandle>,
+    transport_packets: Arc<AtomicU64>,
+) {
+    let header: FileStreamHeader = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_framed_msgpack(&mut recv, 128 * 1024),
+    )
+    .await
+    {
+        Ok(Ok(header)) => header,
+        Ok(Err(error)) => {
+            log::warn!("raw file stream header read failed: {error}");
+            return;
+        }
+        Err(_) => {
+            log::warn!("raw file stream header timed out");
+            return;
+        }
+    };
+
+    let reject = |reason: &str| FileStreamResumeAck {
+        accepted: false,
+        resume_offset: 0,
+        error: Some(reason.to_string()),
+    };
+
+    if header.protocol != FILE_TRANSFER_PROTOCOL && header.protocol != CLIPBOARD_FILES_PROTOCOL {
+        let _ = write_framed_msgpack(&mut send, &reject("unsupported protocol")).await;
+        let _ = send.finish();
+        return;
+    }
+    if !layout.file_transfer_enabled {
+        let _ = write_framed_msgpack(&mut send, &reject("file transfer disabled")).await;
+        let _ = send.finish();
+        return;
+    }
+    if !file_transfer_fields_authorized(
+        &layout,
+        &header.cluster_id,
+        &header.pair_secret,
+        &header.origin_id,
+    ) {
+        let _ = write_framed_msgpack(&mut send, &reject("unauthorized")).await;
+        let _ = send.finish();
+        return;
+    }
+    if header.protocol == CLIPBOARD_FILES_PROTOCOL && !layout.clipboard_sync {
+        let _ = write_framed_msgpack(&mut send, &reject("clipboard sync disabled")).await;
+        let _ = send.finish();
+        return;
+    }
+    if header.origin_id == local_peer_id {
+        let _ = write_framed_msgpack(
+            &mut send,
+            &FileStreamResumeAck {
+                accepted: true,
+                resume_offset: header.total_bytes,
+                error: None,
+            },
+        )
+        .await;
+        let _ = send.write_all(b"ok").await;
+        let _ = send.finish();
+        return;
+    }
+    if header.total_bytes > STREAM_TRANSFER_MAX_FILE_BYTES {
+        let _ = write_framed_msgpack(&mut send, &reject("file exceeds size limit")).await;
+        let _ = send.finish();
+        return;
+    }
+    let Some(file_name) = sanitize_transfer_file_name(&header.file_name) else {
+        let _ = write_framed_msgpack(&mut send, &reject("invalid file name")).await;
+        let _ = send.finish();
+        return;
+    };
+
+    if let Err(error) = fs::create_dir_all(&receive_root) {
+        let _ = write_framed_msgpack(&mut send, &reject(&error.to_string())).await;
+        let _ = send.finish();
+        return;
+    }
+    cleanup_stale_stream_parts(&receive_root);
+
+    let safe_key = sanitize_transfer_id(&header.resume_key);
+    let temp_path = receive_root.join(format!(".kvmflow-stream-{safe_key}-{file_name}.part"));
+    let drop_root = app.as_ref().and_then(|handle| {
+        resolve_file_transfer_drop_root(
+            handle,
+            &receive_root,
+            header.client_log,
+            header.drag_drop,
+            header.drop_to_desktop,
+        )
+    });
+    let final_root = drop_root.as_deref().unwrap_or(&receive_root);
+    if drop_root.is_some() {
+        let _ = fs::create_dir_all(final_root);
+    }
+    let mut final_path = unique_transfer_destination(final_root, &file_name);
+
+    let existing_len = fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+    let (resume_offset, file) = if existing_len > 0 && existing_len <= header.total_bytes {
+        match fs::OpenOptions::new().append(true).open(&temp_path) {
+            Ok(file) => (existing_len, file),
+            Err(error) => {
+                let _ = write_framed_msgpack(&mut send, &reject(&error.to_string())).await;
+                let _ = send.finish();
+                return;
+            }
+        }
+    } else {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+        {
+            Ok(file) => (0, file),
+            Err(error) => {
+                let _ = write_framed_msgpack(&mut send, &reject(&error.to_string())).await;
+                let _ = send.finish();
+                return;
+            }
+        }
+    };
+
+    if write_framed_msgpack(
+        &mut send,
+        &FileStreamResumeAck {
+            accepted: true,
+            resume_offset,
+            error: None,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut received_bytes = resume_offset;
+    let mut writer = std::io::BufWriter::with_capacity(STREAM_TRANSFER_CHUNK_BYTES, file);
+    let mut buffer = vec![0_u8; STREAM_TRANSFER_CHUNK_BYTES];
+    let mut stream_failed = false;
+
+    while received_bytes < header.total_bytes {
+        match tokio::time::timeout(Duration::from_secs(30), recv.read(&mut buffer)).await {
+            Ok(Ok(Some(0))) => continue,
+            Ok(Ok(Some(n))) => {
+                let remaining = (header.total_bytes - received_bytes) as usize;
+                let take = n.min(remaining);
+                if tokio::task::block_in_place(|| writer.write_all(&buffer[..take])).is_err() {
+                    stream_failed = true;
+                    break;
+                }
+                received_bytes = received_bytes.saturating_add(take as u64);
+                if n > take {
+                    stream_failed = true;
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                log::warn!("raw file stream read failed: {error}");
+                stream_failed = true;
+                break;
+            }
+            Err(_) => {
+                log::warn!("raw file stream read timed out");
+                stream_failed = true;
+                break;
+            }
+        }
+    }
+
+    if tokio::task::block_in_place(|| writer.flush()).is_err() {
+        stream_failed = true;
+    }
+    drop(writer);
+
+    if stream_failed || received_bytes != header.total_bytes {
+        // Leave `.part` on disk so the next attempt resumes from `received_bytes`.
+        let _ = send.write_all(b"reject").await;
+        let _ = send.finish();
+        return;
+    }
+
+    let finalize = tokio::task::block_in_place(|| {
+        finalize_received_transfer(&temp_path, &mut final_path, header.directory_bundle)
+    });
+    match finalize {
+        Ok(()) => {
+            if header.clipboard_transfer {
+                clipboard_exchange::remember_file(
+                    &header.origin_id,
+                    &header.transfer_id,
+                    final_path.clone(),
+                );
+            }
+            transport_packets.fetch_add(1, Ordering::Relaxed);
+            log::info!(
+                "received raw file stream {} bytes={} resumed_from={} path={}",
+                file_name,
+                header.total_bytes,
+                resume_offset,
+                final_path.display()
+            );
+            let _ = send.write_all(b"ok").await;
+            let _ = send.finish();
+        }
+        Err(error) => {
+            log::warn!("raw file stream finalize failed: {error}");
+            let _ = send.write_all(b"reject").await;
+            let _ = send.finish();
+        }
+    }
 }
 
 fn sanitize_transfer_file_name(name: &str) -> Option<String> {
@@ -10695,6 +12060,7 @@ mod tests {
                     pointer_speed: 1.0,
                     scroll_speed: 1.0,
                     invert_scroll: false,
+                    mac_address: String::new(),
                     id: "local-device".into(),
                     name: "Local".into(),
                     platform: "macos".into(),
@@ -10716,6 +12082,7 @@ mod tests {
                     pointer_speed: 1.0,
                     scroll_speed: 1.0,
                     invert_scroll: false,
+                    mac_address: String::new(),
                     id: "peer-client-10-0-0-2".into(),
                     name: "Client".into(),
                     platform: "windows".into(),
@@ -10756,6 +12123,14 @@ mod tests {
             modifier_map: default_modifier_map(),
             edge_switch_hotkey: default_edge_switch_hotkey(),
             screen_switch_hotkeys: ScreenSwitchHotkeys::default(),
+            cursor_locked: false,
+            edge_crossing_delay_ms: 0,
+            edge_crossing_modifier: default_edge_crossing_modifier(),
+            forward_system_shortcuts: default_true(),
+            local_only_hotkeys: Vec::new(),
+            prevent_sleep: false,
+            edge_corner_deadzone_px: 0,
+            auto_pause_fullscreen: false,
         }
     }
 
@@ -12549,5 +13924,263 @@ mod tests {
         );
         // A non-numeric trailing segment stays part of a bare host.
         assert_eq!(split_host_port("myhost"), ("myhost".to_string(), None));
+    }
+
+    #[test]
+    fn finish_ack_timeout_scales_with_file_size() {
+        assert_eq!(finish_ack_timeout(1024), Duration::from_secs(30));
+        assert!(finish_ack_timeout(2 * 1024 * 1024 * 1024) >= Duration::from_secs(500));
+        assert_eq!(finish_ack_timeout(20 * 1024 * 1024 * 1024), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn raw_file_stream_transfers_and_resumes_multi_megabyte_files() {
+        let free_port = || UdpSocket::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let sandbox = tempfile::tempdir().unwrap();
+        let source_dir = sandbox.path().join("source");
+        let receive_dir = sandbox.path().join("received");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&receive_dir).unwrap();
+
+        let source_path = source_dir.join("large.bin");
+        let payload: Vec<u8> = (0..(3 * 1024 * 1024 + 321_000))
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        fs::write(&source_path, &payload).unwrap();
+
+        let sender = quic_transport::start(
+            free_port(),
+            sandbox.path().join("sender-id"),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| true),
+        )
+        .unwrap();
+
+        let mut layout = test_layout();
+        layout.file_transfer_enabled = true;
+        layout.devices[1].transport_public_key = sender.public_key().into();
+        let origin = layout.devices[1].id.clone();
+
+        let transfers = Arc::new(Mutex::new(HashMap::new()));
+        let stream_layout = layout.clone();
+        let stream_root = receive_dir.clone();
+        let stream_transfers = Arc::clone(&transfers);
+        let raw_layout = layout.clone();
+        let raw_root = receive_dir.clone();
+        let raw_packets = Arc::new(AtomicU64::new(0));
+        let raw_packets_clone = Arc::clone(&raw_packets);
+
+        let receiver = quic_transport::start_with_raw_stream(
+            free_port(),
+            sandbox.path().join("receiver-id"),
+            Arc::new(|_, _| {}),
+            Arc::new(move |bytes, _| {
+                let Some(packet) = decode_wire_packet::<FileTransferPacket>(&bytes) else {
+                    return false;
+                };
+                handle_decoded_file_transfer_packet_with_caps(
+                    packet,
+                    &stream_layout,
+                    "local-device",
+                    &stream_transfers,
+                    &stream_root,
+                    None,
+                    true,
+                )
+            }),
+            Arc::new(move |send, recv, _| {
+                let l = raw_layout.clone();
+                let r = raw_root.clone();
+                let p = Arc::clone(&raw_packets_clone);
+                Box::pin(async move {
+                    handle_raw_file_stream(send, recv, l, "local-device".into(), r, None, p).await;
+                })
+            }),
+        )
+        .unwrap();
+
+        let target = FileTransferTarget {
+            device_id: "local-device".into(),
+            name: "Receiver".into(),
+            addr: format!("127.0.0.1:{}", receiver.port()),
+            transport_public_key: receiver.public_key().into(),
+            protocol_version: quic_transport::PROTOCOL_VERSION,
+            cluster_id: layout.cluster_id.clone(),
+            pair_secret: layout.pair_secret.clone(),
+        };
+        let transfer_file = TransferFile {
+            path: source_path.clone(),
+            name: "large.bin".into(),
+            total_bytes: payload.len() as u64,
+            directory: false,
+            bundle: None,
+        };
+
+        // 1. Fresh continuous stream transfer: completes in 1 stream operation.
+        let count = send_transfer_file(
+            &sender,
+            &origin,
+            &target,
+            &transfer_file,
+            "stream-fresh-1",
+            DropMode::TransfersFolder,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read(receive_dir.join("large.bin")).unwrap(), payload);
+
+        // 2. Resume test: pre-seed partial `.part` for a second file, send, and verify final bytes.
+        let resume_path = source_dir.join("resume.bin");
+        let resume_payload: Vec<u8> = (0..(3 * 1024 * 1024 + 512_000))
+            .map(|i| ((i * 17 + 13) % 241) as u8)
+            .collect();
+        fs::write(&resume_path, &resume_payload).unwrap();
+        let resume_file = TransferFile {
+            path: resume_path.clone(),
+            name: "resume.bin".into(),
+            total_bytes: resume_payload.len() as u64,
+            directory: false,
+            bundle: None,
+        };
+        let resume_key = compute_file_resume_key(&origin, &resume_file);
+        let safe_key = sanitize_transfer_id(&resume_key);
+        let part_path = receive_dir.join(format!(".kvmflow-stream-{safe_key}-resume.bin.part"));
+        let split_offset = 1_500_000;
+        fs::write(&part_path, &resume_payload[..split_offset]).unwrap();
+
+        let count2 = send_transfer_file(
+            &sender,
+            &origin,
+            &target,
+            &resume_file,
+            "stream-resume-2",
+            DropMode::TransfersFolder,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count2, 1);
+        assert!(!part_path.exists());
+        assert_eq!(fs::read(receive_dir.join("resume.bin")).unwrap(), resume_payload);
+
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[test]
+    fn legacy_peer_without_raw_stream_falls_back_to_chunked_protocol() {
+        let free_port = || UdpSocket::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let sandbox = tempfile::tempdir().unwrap();
+        let source_path = sandbox.path().join("legacy.bin");
+        let receive_dir = sandbox.path().join("received");
+        fs::create_dir_all(&receive_dir).unwrap();
+        let payload: Vec<u8> = (0..600_000).map(|i| (i % 251) as u8).collect();
+        fs::write(&source_path, &payload).unwrap();
+
+        let sender = quic_transport::start(
+            free_port(),
+            sandbox.path().join("sender-id"),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| true),
+        )
+        .unwrap();
+
+        let mut layout = test_layout();
+        layout.file_transfer_enabled = true;
+        layout.devices[1].transport_public_key = sender.public_key().into();
+        let origin = layout.devices[1].id.clone();
+
+        let transfers = Arc::new(Mutex::new(HashMap::new()));
+        let legacy_layout = layout.clone();
+        let legacy_root = receive_dir.clone();
+        let legacy_transfers = Arc::clone(&transfers);
+        // Simulate an older MyKVM peer that rejects "stream-probe".
+        let receiver = quic_transport::start(
+            free_port(),
+            sandbox.path().join("receiver-id"),
+            Arc::new(|_, _| {}),
+            Arc::new(move |bytes, _| {
+                if let Some(packet) = decode_wire_packet::<FileTransferPacket>(&bytes) {
+                    if packet.kind == "stream-probe" {
+                        return false;
+                    }
+                }
+                handle_file_transfer_packet_with_root(
+                    &bytes,
+                    &legacy_layout,
+                    "local-device",
+                    &legacy_transfers,
+                    &legacy_root,
+                )
+            }),
+        )
+        .unwrap();
+
+        let target = FileTransferTarget {
+            device_id: "local-device".into(),
+            name: "Legacy".into(),
+            addr: format!("127.0.0.1:{}", receiver.port()),
+            transport_public_key: receiver.public_key().into(),
+            protocol_version: quic_transport::PROTOCOL_VERSION,
+            cluster_id: layout.cluster_id.clone(),
+            pair_secret: layout.pair_secret.clone(),
+        };
+        let file = TransferFile {
+            path: source_path,
+            name: "legacy.bin".into(),
+            total_bytes: payload.len() as u64,
+            directory: false,
+            bundle: None,
+        };
+
+        let count = send_transfer_file(
+            &sender,
+            &origin,
+            &target,
+            &file,
+            "legacy-1",
+            DropMode::TransfersFolder,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(count > 1);
+        assert_eq!(fs::read(receive_dir.join("legacy.bin")).unwrap(), payload);
+
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[test]
+    fn wol_magic_packet_normalizes_mac_and_rejects_invalid_input() {
+        assert_eq!(normalize_mac_address("aa-bb-cc-11-22-33"), "AA:BB:CC:11:22:33");
+        assert_eq!(normalize_mac_address("aabb.cc11.2233"), "AA:BB:CC:11:22:33");
+        assert!(normalize_mac_address("invalid").is_empty());
+
+        let packet = build_wol_magic_packet("00:11:22:33:44:55").unwrap();
+        assert_eq!(&packet[..6], &[0xFF; 6]);
+        assert_eq!(&packet[6..12], &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(&packet[96..102], &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(build_wol_magic_packet("1234").is_err());
+    }
+
+    #[test]
+    fn edge_crossing_and_local_hotkeys_normalize_cleanly() {
+        assert_eq!(normalize_edge_crossing_delay_ms(0), 0);
+        assert_eq!(normalize_edge_crossing_delay_ms(120), 120);
+        assert_eq!(normalize_edge_crossing_delay_ms(300), 240);
+        assert_eq!(normalize_edge_crossing_modifier("OPTION"), "alt");
+        assert_eq!(normalize_edge_crossing_modifier("Cmd"), "meta");
+        assert_eq!(normalize_edge_crossing_modifier("unknown"), "none");
+
+        let list = normalize_local_only_hotkeys(vec![
+            " Meta + Tab ".into(),
+            "meta+tab".into(),
+            "disabled".into(),
+            "Ctrl + Alt + Del".into(),
+        ]);
+        assert_eq!(list, vec!["meta+tab".to_string(), "ctrl+alt+del".to_string()]);
     }
 }

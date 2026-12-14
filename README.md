@@ -21,6 +21,8 @@ KVMFlow is an independent MIT-licensed fork of [MyKVM](https://github.com/XxMino
 ## Quick start
 
 1. **Install on both machines.** KVMFlow or MyKVM 0.9.16 or later on each.
+   - **Homebrew (macOS, once a release DMG is published):** `brew install --cask iqnren/kvmflow/kvmflow`
+   - **Build locally (macOS):** `npm run mac:build-install`
 2. **Pick roles.** On the machine whose keyboard and mouse you want to share, keep **Server** (the default). On the other machine switch to **Client** in Settings.
 3. **Connect.** On the same LAN the two find each other. Otherwise open **Devices**, type the other machine's address (`IP` or `IP:port`) and click **Add**.
 4. **Pair.** Enter the pairing code shown on the other machine.

@@ -10,7 +10,7 @@ export function DeviceSettingsModal({ device, language, onClose, onSave, onRepai
   device: Device
   language: 'cn' | 'en'
   onClose: () => void
-  onSave: (pointerSpeed: number, scrollSpeed: number, invertScroll: boolean) => Promise<void>
+  onSave: (pointerSpeed: number, scrollSpeed: number, invertScroll: boolean, macAddress: string) => Promise<void>
   onRepair: () => void
   onRemove: () => void
 }) {
@@ -18,11 +18,12 @@ export function DeviceSettingsModal({ device, language, onClose, onSave, onRepai
   const [pointerSpeed, setPointerSpeed] = useState(device.pointerSpeed ?? 1)
   const [scrollSpeed, setScrollSpeed] = useState(device.scrollSpeed ?? 1)
   const [invertScroll, setInvertScroll] = useState(device.invertScroll ?? false)
+  const [macAddress, setMacAddress] = useState(device.macAddress ?? '')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   async function save() {
     setPending(true); setError(null)
-    try { await onSave(pointerSpeed, scrollSpeed, invertScroll); onClose() }
+    try { await onSave(pointerSpeed, scrollSpeed, invertScroll, macAddress.trim()); onClose() }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally { setPending(false) }
   }
@@ -38,9 +39,27 @@ export function DeviceSettingsModal({ device, language, onClose, onSave, onRepai
             {SCROLL_SPEEDS.map(speed => <option key={speed} value={speed}>{speed}×{speed === 1 ? (cn ? '（默认）' : ' (default)') : ''}</option>)}
           </select></label>
       </div>
-      <div>
-        <label className="modal-checkbox"><input type="checkbox" checked={invertScroll} disabled={pending} onChange={event => setInvertScroll(event.target.checked)} />
-          <span>{cn ? '反转滚动方向' : 'Reverse scroll direction'}</span></label>
+      <label className="modal-field" style={{ marginTop: 12 }}>
+        <span>{cn ? 'MAC 地址（远程唤醒 WoL，可选）' : 'MAC Address (Wake-on-LAN, optional)'}</span>
+        <input
+          value={macAddress}
+          disabled={pending}
+          onChange={event => setMacAddress(event.target.value)}
+          placeholder="AA:BB:CC:DD:EE:FF"
+        />
+      </label>
+      <div className="modal-switch-block">
+        <div className="modal-switch-row">
+          <span>{cn ? '反转滚动方向' : 'Reverse scroll direction'}</span>
+          <button
+            type="button"
+            className="ios-pill-switch"
+            aria-pressed={invertScroll}
+            aria-label={cn ? '反转滚动方向' : 'Reverse scroll direction'}
+            disabled={pending}
+            onClick={() => setInvertScroll((current) => !current)}
+          />
+        </div>
         <p className="modal-help">{cn ? '仅影响这台远端设备的滚动方向，可用于配合 macOS 自然滚动或 MOS。' : 'Changes scrolling only on this remote device, including when using macOS natural scrolling or MOS.'}</p>
       </div>
       <div className="modal-maintenance"><span>{cn ? '连接维护' : 'Connection maintenance'}</span>

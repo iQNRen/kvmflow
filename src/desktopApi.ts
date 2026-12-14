@@ -7,7 +7,10 @@ import type {
   DiscoveryStatus,
   InputServiceStatus,
   PerformanceSample,
+  ReceivedTransferEntry,
   RuntimeStatus,
+  SecondaryDisplayOptions,
+  SecondaryDisplayStatus,
 } from './runtime'
 import type { LayoutState, UpdateChannel } from './types'
 
@@ -199,6 +202,16 @@ export async function openLogDirectory(): Promise<void> {
   await invoke('open_log_directory')
 }
 
+export async function openMacosPermissionSettings(
+  target: 'accessibility' | 'input_monitoring' | 'screen_recording',
+): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+
+  await invoke('open_macos_permission_settings', { target })
+}
+
 export async function stopRuntime(): Promise<RuntimeStatus> {
   if (!isTauri()) {
     return BROWSER_RUNTIME
@@ -315,6 +328,126 @@ export async function uninstallInputService(): Promise<InputServiceStatus> {
   return invoke<InputServiceStatus>('uninstall_input_service')
 }
 
+export async function sendSecureAttention(deviceId: string): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+  await invoke('send_secure_attention', { deviceId })
+}
+
+export async function setCursorLocked(locked: boolean): Promise<AppStateSnapshot | null> {
+  if (!isTauri()) {
+    return null
+  }
+  return invoke<AppStateSnapshot>('set_cursor_locked', { locked })
+}
+
+export async function switchToDevice(deviceId: string): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+  await invoke('switch_to_device', { deviceId })
+}
+
+export async function wakeDeviceWol(
+  deviceId?: string,
+  macAddress?: string,
+  ipHint?: string,
+): Promise<string> {
+  if (!isTauri()) {
+    return macAddress ?? ''
+  }
+  return invoke<string>('wake_device_wol', {
+    deviceId: deviceId ?? null,
+    macAddress: macAddress ?? null,
+    ipHint: ipHint ?? null,
+  })
+}
+
+export async function pickFilesForTransfer(pickFolders = false): Promise<string[]> {
+  if (!isTauri()) {
+    return []
+  }
+  return invoke<string[]>('pick_files_for_transfer', { pickFolders })
+}
+
+export async function openTransfersDirectory(): Promise<string> {
+  if (!isTauri()) {
+    return ''
+  }
+  return invoke<string>('open_transfers_directory')
+}
+
+export async function listReceivedTransfers(): Promise<ReceivedTransferEntry[]> {
+  if (!isTauri()) {
+    return []
+  }
+  return invoke<ReceivedTransferEntry[]>('list_received_transfers')
+}
+
+export async function readSecondaryDisplayStatus(): Promise<SecondaryDisplayStatus> {
+  if (!isTauri()) {
+    return {
+      running: false,
+      supported: false,
+      permissionGranted: false,
+      mirrorMain: false,
+      width: 1920,
+      height: 1200,
+      hiDpi: true,
+      targetFps: 45,
+      port: 0,
+      token: '',
+      viewerUrl: '',
+      viewerUrls: [],
+      viewerCount: 0,
+      framesSent: 0,
+      displayId: 0,
+      lastError: null,
+    }
+  }
+  return invoke<SecondaryDisplayStatus>('read_secondary_display_status')
+}
+
+export async function startSecondaryDisplay(
+  options: SecondaryDisplayOptions,
+): Promise<SecondaryDisplayStatus> {
+  if (!isTauri()) {
+    throw new Error('Secondary display requires the Tauri desktop runtime.')
+  }
+  return invoke<SecondaryDisplayStatus>('start_secondary_display', { options })
+}
+
+export async function stopSecondaryDisplay(): Promise<SecondaryDisplayStatus> {
+  if (!isTauri()) {
+    return readSecondaryDisplayStatus()
+  }
+  return invoke<SecondaryDisplayStatus>('stop_secondary_display')
+}
+
+export async function requestScreenCapturePermission(): Promise<boolean> {
+  if (!isTauri()) {
+    return false
+  }
+  return invoke<boolean>('request_screen_capture_permission')
+}
+
+export async function openSecondaryDisplayViewer(
+  url: string,
+  title?: string,
+  fullscreen = false,
+): Promise<void> {
+  if (!isTauri()) {
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  await invoke('open_secondary_display_viewer', {
+    url,
+    title: title ?? null,
+    fullscreen,
+  })
+}
+
 export async function sendFilesToDevice(deviceId: string, paths: string[]): Promise<FileTransferSummary> {
   if (!isTauri()) {
     return {
@@ -393,7 +526,7 @@ export async function toggleMaximizeMainWindow(): Promise<void> {
   await invoke('toggle_maximize_main_window')
 }
 
-export async function openMainWindowTab(tab?: 'layout' | 'devices' | 'settings'): Promise<void> {
+export async function openMainWindowTab(tab?: 'layout' | 'devices' | 'displays' | 'transfers' | 'settings'): Promise<void> {
   if (!isTauri()) {
     return
   }

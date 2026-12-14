@@ -36,6 +36,14 @@ export const defaultLayout: LayoutState = {
   modifierMap: { control: 'meta', alt: 'same', meta: 'control' },
   edgeSwitchHotkey: 'alt+shift+k',
   screenSwitchHotkeys: { left: 'alt+left', right: 'alt+right', up: 'alt+up', down: 'alt+down' },
+  cursorLocked: false,
+  edgeCrossingDelayMs: 0,
+  edgeCrossingModifier: 'none',
+  forwardSystemShortcuts: true,
+  localOnlyHotkeys: [],
+  preventSleep: false,
+  edgeCornerDeadzonePx: 20,
+  autoPauseFullscreen: false,
   devices: [
     {
       id: 'local-device',

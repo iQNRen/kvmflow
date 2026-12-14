@@ -8,12 +8,16 @@ import {
   openMainWindowTab,
   quitApp,
   saveLayout,
+  sendSecureAttention,
   setAutostart,
+  setCursorLocked,
   startRuntime,
   stopRuntime,
+  switchToDevice,
 } from './desktopApi'
 import type { AppStateSnapshot, RuntimeStatus } from './runtime'
 import type { AirdropRelayMode, LayoutState } from './types'
+import { BrandMark } from './BrandMark'
 import { DeviceGlyph } from './DeviceGlyph'
 import './TrayPopover.css'
 
@@ -138,8 +142,45 @@ export default function TrayPopover() {
 
   const localDevice = layout?.devices.find((device) => device.role === 'local')
   const remoteDevices = (layout?.devices ?? []).filter((device) => device.role !== 'local')
+  const onlineRemoteDevices = remoteDevices.filter((device) => device.online)
   const isMac = localDevice?.platform === 'macos'
   const isClient = layout?.machineRole === 'client'
+  const cursorLocked = Boolean(layout?.cursorLocked)
+  const activeTargetId = runtime?.activeTargetDeviceId ?? null
+  const primaryOnlinePeer =
+    onlineRemoteDevices.find((device) => device.id === activeTargetId) ??
+    onlineRemoteDevices.find((device) => device.id === layout?.activeDeviceId) ??
+    onlineRemoteDevices[0]
+
+  async function handleToggleCursorLock() {
+    if (!layout || busy) return
+    setBusy(true)
+    try {
+      const next = await setCursorLocked(!cursorLocked)
+      if (next) setSnapshot(next)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDeviceClick(deviceId: string, online: boolean) {
+    if (!isClient && online && runtime?.started) {
+      await switchToDevice(deviceId).catch(() => {})
+      void hidePopoverWindow()
+      return
+    }
+    void openMainWindowTab('devices')
+  }
+
+  async function handleSendCad() {
+    if (!primaryOnlinePeer || busy) return
+    setBusy(true)
+    try {
+      await sendSecureAttention(primaryOnlinePeer.id).catch(() => {})
+    } finally {
+      setBusy(false)
+    }
+  }
   const roleLabel =
     layout?.machineRole === 'client'
       ? cn
@@ -158,7 +199,7 @@ export default function TrayPopover() {
       <div className={`popover-card ${theme === 'light' ? 'theme-light' : ''}`}>
         <header className="popover-header">
           <div className="popover-brand">
-            <div className="popover-brand-icon">KF</div>
+            <BrandMark className="popover-brand-mark" />
             <div className="popover-brand-meta">
               <div className="popover-title-row">
                 <strong>KVMFlow</strong>
@@ -234,23 +275,52 @@ export default function TrayPopover() {
             </button>
 
             {remoteDevices.length > 0 ? (
-              remoteDevices.slice(0, 3).map((device) => (
-                <button
-                  key={device.id}
-                  type="button"
-                  className="popover-device-card"
-                  onClick={() => void openMainWindowTab('devices')}
-                >
-                  <div className="popover-device-top">
-                    <DeviceGlyph platform={device.platform} className="popover-device-icon" size={16} />
-                    <span className={`popover-device-badge ${device.online ? 'online' : ''}`}>
-                      {device.online ? (cn ? '在线' : 'Online') : cn ? '离线' : 'Offline'}
-                    </span>
-                  </div>
-                  <div className="popover-device-name">{device.name}</div>
-                  <div className="popover-device-sub">{device.host}</div>
-                </button>
-              ))
+              remoteDevices.slice(0, 3).map((device) => {
+                const rtt = runtime?.peerRtts?.[device.id]
+                const isControlled = activeTargetId === device.id
+                return (
+                  <button
+                    key={device.id}
+                    type="button"
+                    className={`popover-device-card ${isControlled ? 'active-target' : ''}`}
+                    onClick={() => void handleDeviceClick(device.id, device.online)}
+                    title={
+                      !isClient && device.online && runtime?.started
+                        ? cn
+                          ? '点击立即切换控制此设备'
+                          : 'Click to control this device'
+                        : device.host
+                    }
+                  >
+                    <div className="popover-device-top">
+                      <DeviceGlyph platform={device.platform} className="popover-device-icon" size={16} />
+                      <span className={`popover-device-badge ${device.online ? 'online' : ''}`}>
+                        {device.online
+                          ? rtt != null
+                            ? `${rtt}ms`
+                            : cn
+                              ? '在线'
+                              : 'Online'
+                          : cn
+                            ? '离线'
+                            : 'Offline'}
+                      </span>
+                    </div>
+                    <div className="popover-device-name">{device.name}</div>
+                    <div className="popover-device-sub">
+                      {isControlled
+                        ? cn
+                          ? '● 正在控制'
+                          : '● Controlling'
+                        : !isClient && device.online && runtime?.started
+                          ? cn
+                            ? '点击切换控制 ›'
+                            : 'Click to switch ›'
+                          : device.host}
+                    </div>
+                  </button>
+                )
+              })
             ) : (
               <button
                 type="button"
@@ -264,6 +334,39 @@ export default function TrayPopover() {
               </button>
             )}
           </div>
+
+          {!isClient ? (
+            <div className="popover-action-strip">
+              <button
+                type="button"
+                className={`popover-action-btn ${cursorLocked ? 'active' : ''}`}
+                disabled={busy}
+                onClick={() => void handleToggleCursorLock()}
+              >
+                {cursorLocked ? (cn ? '已锁本屏' : 'Locked') : cn ? '锁定本屏' : 'Lock Screen'}
+              </button>
+              <button
+                type="button"
+                className="popover-action-btn"
+                onClick={() => void openMainWindowTab('transfers')}
+              >
+                {cn ? '传输文件' : 'Transfers'}
+              </button>
+              <button
+                type="button"
+                className="popover-action-btn"
+                disabled={!primaryOnlinePeer || !runtime?.started || busy}
+                onClick={() => void handleSendCad()}
+                title={
+                  primaryOnlinePeer
+                    ? `${cn ? '发送到' : 'Send to'} ${primaryOnlinePeer.name}`
+                    : undefined
+                }
+              >
+                Ctrl+Alt+Del
+              </button>
+            </div>
+          ) : null}
 
           <div className="popover-section-label">
             <span>{cn ? '快捷开关' : 'Quick Controls'}</span>
@@ -362,6 +465,13 @@ export default function TrayPopover() {
               onClick={() => void openMainWindowTab('devices')}
             >
               {cn ? '设备' : 'Devices'}
+            </button>
+            <button
+              type="button"
+              className="popover-nav-btn"
+              onClick={() => void openMainWindowTab('transfers')}
+            >
+              {cn ? '传输' : 'Files'}
             </button>
             <button
               type="button"

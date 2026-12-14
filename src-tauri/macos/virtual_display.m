@@ -1,0 +1,476 @@
+#import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <VideoToolbox/VideoToolbox.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+@end
+
+@interface CGVirtualDisplaySettings : NSObject
+@property (nonatomic) unsigned int hiDPI;
+@property (retain, nonatomic) NSArray<CGVirtualDisplayMode *> *modes;
+@end
+
+@interface CGVirtualDisplayDescriptor : NSObject
+@property (retain, nonatomic) dispatch_queue_t queue;
+@property (retain, nonatomic) NSString *name;
+@property (nonatomic) unsigned int maxPixelsWide;
+@property (nonatomic) unsigned int maxPixelsHigh;
+@property (nonatomic) CGSize sizeInMillimeters;
+@property (nonatomic) uint32_t productID;
+@property (nonatomic) uint32_t vendorID;
+@property (nonatomic) uint32_t serialNum;
+@property (nonatomic) CGPoint redPrimary;
+@property (nonatomic) CGPoint greenPrimary;
+@property (nonatomic) CGPoint bluePrimary;
+@property (nonatomic) CGPoint whitePoint;
+@end
+
+@interface CGVirtualDisplay : NSObject
+@property (readonly, nonatomic) CGDirectDisplayID displayID;
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@end
+
+typedef void (*KVMFlowFrameCallback)(
+    const uint8_t *jpeg_bytes,
+    size_t len,
+    uint32_t width,
+    uint32_t height,
+    void *ctx
+);
+
+@interface KVMFlowStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, assign) KVMFlowFrameCallback callback;
+@property (nonatomic, assign) void *callbackCtx;
+@property (nonatomic, assign) double jpegQuality;
+@property (nonatomic, assign) atomic_bool *stoppedFlag;
+@end
+
+@implementation KVMFlowStreamDelegate
+
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type
+{
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !self.callback) {
+        return;
+    }
+    if (self.stoppedFlag && atomic_load(self.stoppedFlag)) {
+        return;
+    }
+    if (!CMSampleBufferIsValid(sampleBuffer)) {
+        return;
+    }
+
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFDictionaryRef dict = CFArrayGetValueAtIndex(attachments, 0);
+        if (dict) {
+            CFNumberRef statusNum = CFDictionaryGetValue(dict, SCStreamFrameInfoStatus);
+            if (statusNum) {
+                NSInteger status = 0;
+                CFNumberGetValue(statusNum, kCFNumberNSIntegerType, &status);
+                if (status != SCFrameStatusComplete && status != SCFrameStatusStarted) {
+                    return;
+                }
+            }
+        }
+    }
+
+    CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pixelBuffer) {
+        return;
+    }
+
+    CGImageRef cgImage = NULL;
+    OSStatus vtStatus = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, NULL, &cgImage);
+    if (vtStatus != noErr || !cgImage) {
+        return;
+    }
+
+    uint32_t width = (uint32_t)CGImageGetWidth(cgImage);
+    uint32_t height = (uint32_t)CGImageGetHeight(cgImage);
+    NSMutableData *jpegData = [[NSMutableData alloc] initWithCapacity:width * height / 6];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)jpegData,
+        CFSTR("public.jpeg"),
+        1,
+        NULL
+    );
+    if (dest) {
+        NSDictionary *props = @{
+            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(self.jpegQuality),
+            (__bridge NSString *)kCGImageDestinationOptimizeColorForSharing: @YES,
+        };
+        CGImageDestinationAddImage(dest, cgImage, (__bridge CFDictionaryRef)props);
+        if (CGImageDestinationFinalize(dest) && jpegData.length > 0) {
+            self.callback(
+                (const uint8_t *)jpegData.bytes,
+                (size_t)jpegData.length,
+                width,
+                height,
+                self.callbackCtx
+            );
+        }
+        CFRelease(dest);
+    }
+    CGImageRelease(cgImage);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    (void)error;
+}
+
+@end
+
+typedef struct {
+    CGVirtualDisplay *virtual_display;
+    SCStream *stream;
+    KVMFlowStreamDelegate *delegate;
+    dispatch_queue_t capture_queue;
+    CGDirectDisplayID display_id;
+    atomic_bool stopped;
+} KVMFlowVDisplaySession;
+
+static void write_err(char *err_buf, size_t err_len, const char *msg) {
+    if (!err_buf || err_len == 0 || !msg) return;
+    snprintf(err_buf, err_len, "%s", msg);
+}
+
+static bool display_is_online(CGDirectDisplayID target) {
+    uint32_t count = 0;
+    CGDirectDisplayID ids[16];
+    if (CGGetOnlineDisplayList(16, ids, &count) != kCGErrorSuccess) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (ids[i] == target) return true;
+    }
+    return false;
+}
+
+bool kvmflow_screen_capture_preflight(bool request_prompt) {
+    if (CGPreflightScreenCaptureAccess()) {
+        return true;
+    }
+    if (request_prompt) {
+        return CGRequestScreenCaptureAccess();
+    }
+    return false;
+}
+
+void *kvmflow_vdisplay_start(
+    uint32_t width,
+    uint32_t height,
+    bool hi_dpi,
+    uint32_t target_fps,
+    double jpeg_quality,
+    bool mirror_main,
+    KVMFlowFrameCallback on_frame,
+    void *ctx,
+    char *err_buf,
+    size_t err_len
+) {
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            CGRequestScreenCaptureAccess();
+            write_err(
+                err_buf,
+                err_len,
+                "需要 macOS「屏幕录制」权限才能共享无线副屏。请在 系统设置 > 隐私与安全性 > 屏幕录制 中勾选 KVMFlow 后重试。"
+            );
+            return NULL;
+        }
+
+        if (width < 320) width = 1920;
+        if (height < 240) height = 1200;
+        if (target_fps < 10) target_fps = 10;
+        if (target_fps > 60) target_fps = 60;
+        if (jpeg_quality < 0.25) jpeg_quality = 0.25;
+        if (jpeg_quality > 0.95) jpeg_quality = 0.95;
+
+        KVMFlowVDisplaySession *session = calloc(1, sizeof(KVMFlowVDisplaySession));
+        if (!session) {
+            write_err(err_buf, err_len, "分配副屏会话内存失败。");
+            return NULL;
+        }
+        atomic_init(&session->stopped, false);
+        session->capture_queue = dispatch_queue_create("io.github.iqnren.kvmflow.vdisplay", DISPATCH_QUEUE_SERIAL);
+
+        if (mirror_main) {
+            session->display_id = CGMainDisplayID();
+        } else {
+            uint32_t scale = hi_dpi ? 2 : 1;
+            CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
+            desc.queue = session->capture_queue;
+            desc.name = @"KVMFlow Wireless Display";
+            desc.maxPixelsWide = width * scale;
+            desc.maxPixelsHigh = height * scale;
+            double aspect = (double)height / (double)width;
+            desc.sizeInMillimeters = CGSizeMake(280.0, 280.0 * aspect);
+            desc.vendorID = 0x4B56;
+            desc.productID = 0x4601;
+            desc.serialNum = 0x202601;
+            desc.redPrimary = CGPointMake(0.6400, 0.3300);
+            desc.greenPrimary = CGPointMake(0.3000, 0.6000);
+            desc.bluePrimary = CGPointMake(0.1500, 0.0600);
+            desc.whitePoint = CGPointMake(0.3127, 0.3290);
+
+            CGVirtualDisplay *vd = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
+            if (!vd) {
+                free(session);
+                write_err(err_buf, err_len, "创建 macOS 虚拟显示器失败（当前系统环境不支持 CGVirtualDisplay）。");
+                return NULL;
+            }
+
+            CGVirtualDisplayMode *mode = [[CGVirtualDisplayMode alloc]
+                initWithWidth:width
+                       height:height
+                  refreshRate:60.0];
+            CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
+            settings.hiDPI = hi_dpi ? 1 : 0;
+            settings.modes = @[mode];
+            [vd applySettings:settings];
+
+            session->virtual_display = vd;
+            session->display_id = vd.displayID;
+
+            for (int attempt = 0; attempt < 25; attempt++) {
+                if (display_is_online(session->display_id)) break;
+                [NSThread sleepForTimeInterval:0.04];
+            }
+        }
+
+        __block SCDisplay *targetDisplay = nil;
+        __block NSError *contentError = nil;
+        dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                  onScreenWindowsOnly:NO
+                                                    completionHandler:^(SCShareableContent *content, NSError *error) {
+            if (error) {
+                contentError = error;
+            } else if (content) {
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == session->display_id) {
+                        targetDisplay = d;
+                        break;
+                    }
+                }
+            }
+            dispatch_semaphore_signal(contentSem);
+        }];
+        if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+            session->virtual_display = nil;
+            free(session);
+            write_err(err_buf, err_len, "等待 macOS ScreenCaptureKit 枚举显示器超时。");
+            return NULL;
+        }
+        if (contentError || !targetDisplay) {
+            const char *detail = contentError ? contentError.localizedDescription.UTF8String : "未找到新建的虚拟显示器。";
+            write_err(err_buf, err_len, detail);
+            session->virtual_display = nil;
+            free(session);
+            return NULL;
+        }
+
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
+        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+        config.width = mirror_main ? (size_t)targetDisplay.width : width;
+        config.height = mirror_main ? (size_t)targetDisplay.height : height;
+        config.minimumFrameInterval = CMTimeMake(1, (int32_t)target_fps);
+        config.pixelFormat = kCVPixelFormatType_32BGRA;
+        config.showsCursor = YES;
+        config.queueDepth = 2;
+
+        KVMFlowStreamDelegate *delegate = [[KVMFlowStreamDelegate alloc] init];
+        delegate.callback = on_frame;
+        delegate.callbackCtx = ctx;
+        delegate.jpegQuality = jpeg_quality;
+        delegate.stoppedFlag = &session->stopped;
+
+        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
+        NSError *addErr = nil;
+        if (![stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:session->capture_queue error:&addErr]) {
+            write_err(err_buf, err_len, addErr ? addErr.localizedDescription.UTF8String : "添加 ScreenCaptureKit 输出流失败。");
+            session->virtual_display = nil;
+            free(session);
+            return NULL;
+        }
+
+        __block NSError *startErr = nil;
+        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+        [stream startCaptureWithCompletionHandler:^(NSError *error) {
+            startErr = error;
+            dispatch_semaphore_signal(startSem);
+        }];
+        if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || startErr) {
+            write_err(err_buf, err_len, startErr ? startErr.localizedDescription.UTF8String : "启动屏幕捕获流失败。");
+            session->virtual_display = nil;
+            free(session);
+            return NULL;
+        }
+
+        session->delegate = delegate;
+        session->stream = stream;
+        return session;
+    }
+}
+
+void kvmflow_vdisplay_stop(void *handle) {
+    if (!handle) return;
+    @autoreleasepool {
+        KVMFlowVDisplaySession *session = (KVMFlowVDisplaySession *)handle;
+        atomic_store(&session->stopped, true);
+        if (session->stream) {
+            dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+            [session->stream stopCaptureWithCompletionHandler:^(NSError *error) {
+                (void)error;
+                dispatch_semaphore_signal(stopSem);
+            }];
+            dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            session->stream = nil;
+        }
+        session->delegate = nil;
+        session->virtual_display = nil;
+        session->capture_queue = nil;
+        free(session);
+    }
+}
+
+uint32_t kvmflow_vdisplay_display_id(void *handle) {
+    if (!handle) return 0;
+    KVMFlowVDisplaySession *session = (KVMFlowVDisplaySession *)handle;
+    return session->display_id;
+}
+
+bool kvmflow_vdisplay_bounds(void *handle, double *x, double *y, double *w, double *h) {
+    if (!handle) return false;
+    KVMFlowVDisplaySession *session = (KVMFlowVDisplaySession *)handle;
+    CGRect bounds = CGDisplayBounds(session->display_id);
+    if (x) *x = bounds.origin.x;
+    if (y) *y = bounds.origin.y;
+    if (w) *w = bounds.size.width;
+    if (h) *h = bounds.size.height;
+    return bounds.size.width > 0 && bounds.size.height > 0;
+}
+
+void kvmflow_vdisplay_inject_pointer(
+    void *handle,
+    uint32_t kind,
+    double norm_x,
+    double norm_y,
+    int32_t button,
+    int32_t delta_x,
+    int32_t delta_y
+) {
+    if (!handle) return;
+    KVMFlowVDisplaySession *session = (KVMFlowVDisplaySession *)handle;
+    if (atomic_load(&session->stopped)) return;
+    CGRect bounds = CGDisplayBounds(session->display_id);
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
+
+    if (norm_x < 0.0) norm_x = 0.0;
+    if (norm_x > 1.0) norm_x = 1.0;
+    if (norm_y < 0.0) norm_y = 0.0;
+    if (norm_y > 1.0) norm_y = 1.0;
+
+    CGPoint pt = CGPointMake(
+        bounds.origin.x + norm_x * bounds.size.width,
+        bounds.origin.y + norm_y * bounds.size.height
+    );
+
+    if (kind == 4) {
+        // Scroll wheel (pixels)
+        CGEventRef ev = CGEventCreateScrollWheelEvent(
+            NULL,
+            kCGScrollEventUnitPixel,
+            2,
+            delta_y,
+            delta_x
+        );
+        if (ev) {
+            CGEventSetLocation(ev, pt);
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+        return;
+    }
+
+    CGEventType evType = kCGEventMouseMoved;
+    CGMouseButton cgBtn = kCGMouseButtonLeft;
+    if (button == 2) cgBtn = kCGMouseButtonRight;
+    else if (button == 1) cgBtn = kCGMouseButtonCenter;
+
+    if (kind == 0) {
+        evType = kCGEventMouseMoved;
+    } else if (kind == 1) {
+        evType = (cgBtn == kCGMouseButtonRight) ? kCGEventRightMouseDown :
+                 (cgBtn == kCGMouseButtonCenter) ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
+    } else if (kind == 2) {
+        evType = (cgBtn == kCGMouseButtonRight) ? kCGEventRightMouseUp :
+                 (cgBtn == kCGMouseButtonCenter) ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
+    } else if (kind == 3) {
+        evType = (cgBtn == kCGMouseButtonRight) ? kCGEventRightMouseDragged :
+                 (cgBtn == kCGMouseButtonCenter) ? kCGEventOtherMouseDragged : kCGEventLeftMouseDragged;
+    }
+
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, evType, pt, cgBtn);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void kvmflow_vdisplay_inject_text(void *handle, const char *utf8_text) {
+    if (!handle || !utf8_text) return;
+    KVMFlowVDisplaySession *session = (KVMFlowVDisplaySession *)handle;
+    if (atomic_load(&session->stopped)) return;
+    @autoreleasepool {
+        NSString *str = [NSString stringWithUTF8String:utf8_text];
+        if (!str || str.length == 0) return;
+        NSUInteger len = str.length;
+        UniChar *chars = (UniChar *)malloc(len * sizeof(UniChar));
+        if (!chars) return;
+        [str getCharacters:chars range:NSMakeRange(0, len)];
+        CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+        if (down && up) {
+            CGEventKeyboardSetUnicodeString(down, (UniCharCount)len, chars);
+            CGEventKeyboardSetUnicodeString(up, (UniCharCount)len, chars);
+            CGEventPost(kCGHIDEventTap, down);
+            CGEventPost(kCGHIDEventTap, up);
+        }
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        free(chars);
+    }
+}
+
+void kvmflow_vdisplay_inject_special_key(void *handle, uint16_t mac_keycode) {
+    if (!handle) return;
+    KVMFlowVDisplaySession *session = (KVMFlowVDisplaySession *)handle;
+    if (atomic_load(&session->stopped)) return;
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)mac_keycode, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)mac_keycode, false);
+    if (down) {
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+    }
+    if (up) {
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    }
+}

@@ -672,6 +672,17 @@ jobs:
               --title "KVMFlow bate" --notes-file beta-notes.md --repo "$GITHUB_REPOSITORY"
           else
             gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
+            dmg_path="$(find dl -maxdepth 1 -name '*.dmg' -type f | head -n 1 || true)"
+            if [[ -n "$dmg_path" && -f Casks/kvmflow.rb ]]; then
+              node scripts/update-homebrew-cask.mjs --version "$VERSION" --dmg "$dmg_path"
+              if ! git diff --quiet -- Casks/kvmflow.rb; then
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add Casks/kvmflow.rb
+                git commit -m "chore(homebrew): update kvmflow cask to v$VERSION"
+                git push origin HEAD:main
+              fi
+            fi
           fi
 
       - name: Retain the latest three rolling beta builds

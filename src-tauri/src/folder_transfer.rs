@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path};
 
 pub(crate) const MAX_ENTRIES: usize = 20_000;
-pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct FolderBundle {

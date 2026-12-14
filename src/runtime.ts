@@ -65,6 +65,45 @@ export interface RuntimeStatus {
   privilege: PrivilegeStatus
   inputService: InputServiceStatus
   inputProtection?: InputProtectionStatus
+  peerRtts?: Record<string, number>
+  activeTargetDeviceId?: string | null
+}
+
+export interface ReceivedTransferEntry {
+  name: string
+  path: string
+  sizeBytes: number
+  isDir: boolean
+  modifiedMs: number
+}
+
+export interface SecondaryDisplayOptions {
+  width: number
+  height: number
+  hiDpi: boolean
+  targetFps: number
+  quality: number
+  mirrorMain: boolean
+  preferredPort: number
+}
+
+export interface SecondaryDisplayStatus {
+  running: boolean
+  supported: boolean
+  permissionGranted: boolean
+  mirrorMain: boolean
+  width: number
+  height: number
+  hiDpi: boolean
+  targetFps: number
+  port: number
+  token: string
+  viewerUrl: string
+  viewerUrls: string[]
+  viewerCount: number
+  framesSent: number
+  displayId: number
+  lastError?: string | null
 }
 
 export interface InputProtectionStatus {

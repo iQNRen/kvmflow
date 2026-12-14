@@ -6,7 +6,7 @@ interface DeviceGlyphProps {
   size?: number
 }
 
-/** Minimalist MacBook / Desktop display silhouette shared by the tray popover and layout canvas. */
+/** Apple SF-Symbol inspired MacBook / Desktop display silhouette. */
 export function DeviceGlyph({ platform, className, size = 16 }: DeviceGlyphProps) {
   if (platform === 'macos') {
     return (
@@ -16,14 +16,23 @@ export function DeviceGlyph({ platform, className, size = 16 }: DeviceGlyphProps
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.8"
+        strokeWidth="1.65"
         strokeLinecap="round"
         strokeLinejoin="round"
         className={className}
         aria-hidden="true"
       >
-        <path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9H4V6z" />
-        <path d="M2 17h20" />
+        <rect
+          x="4"
+          y="4.5"
+          width="16"
+          height="11"
+          rx="2"
+          fill="currentColor"
+          fillOpacity="0.1"
+        />
+        <path d="M2.5 17.5h19l-1 1.5H3.5l-1-1.5Z" fill="currentColor" fillOpacity="0.18" />
+        <path d="M2 17.5h20" />
       </svg>
     )
   }
@@ -35,14 +44,22 @@ export function DeviceGlyph({ platform, className, size = 16 }: DeviceGlyphProps
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.8"
+      strokeWidth="1.65"
       strokeLinecap="round"
       strokeLinejoin="round"
       className={className}
       aria-hidden="true"
     >
-      <rect x="3" y="4" width="18" height="12" rx="2" />
-      <path d="M8 20h8M12 16v4" />
+      <rect
+        x="3"
+        y="4"
+        width="18"
+        height="12"
+        rx="2.2"
+        fill="currentColor"
+        fillOpacity="0.1"
+      />
+      <path d="M9 19.5h6M12 16v3.5" />
     </svg>
   )
 }

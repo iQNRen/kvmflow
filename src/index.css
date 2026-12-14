@@ -1,23 +1,22 @@
 :root {
   font-family:
-    'Aptos', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
-    sans-serif;
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', sans-serif;
   line-height: 1.5;
   font-weight: 400;
   color: #f4f4f5;
-  background: #18181b;
+  background: #12141c;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   color-scheme: dark;
-  /* KVMFlow accent (indigo, the dark end of the icon gradient). Teal and
-     green stay reserved for "online" and success states. */
-  --accent: #818cf8;
-  --accent-fill: #4f46e5;
-  --accent-deep: #4338ca;
-  --accent-soft: rgba(129, 140, 248, 0.16);
-  --accent-ink: #c7d2fe;
+  /* Apple Universal Control / macOS System Blue accent */
+  --accent: #60a5fa;
+  --accent-fill: #0a84ff;
+  --accent-deep: #006be6;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --accent-ink: #93c5fd;
 }
 
 * {
