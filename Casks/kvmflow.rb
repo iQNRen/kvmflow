@@ -21,15 +21,9 @@ cask "kvmflow" do
   end
 
   auto_updates true
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "KVMFlow.app"
-
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-cr", "#{appdir}/KVMFlow.app"],
-                   sudo: false
-  end
 
   zap trash: [
     "~/Library/Application Support/io.github.iqnren.kvmflow",
