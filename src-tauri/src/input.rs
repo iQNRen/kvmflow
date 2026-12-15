@@ -10533,6 +10533,7 @@ mod tests {
             airdrop_relay: Default::default(),
             language: "cn".into(),
             theme_mode: "system".into(),
+            theme_preset: "ocean".into(),
             update_channel: crate::updates::UpdateChannel::Stable,
             performance_monitor: false,
             transport_port_mode: "auto".into(),

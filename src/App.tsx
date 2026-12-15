@@ -83,6 +83,7 @@ import {
 import { BrandMark } from "./BrandMark";
 import { DeviceGlyph } from "./DeviceGlyph";
 import { generateQrMatrix } from "./qrCode";
+import { THEME_PRESETS, themePresetLabel } from "./theme";
 import {
   autoArrangeLayout,
   flattenScreens,
@@ -117,6 +118,7 @@ import type {
   Platform,
   Screen,
   ThemeMode,
+  ThemePreset,
   TransfersCleanupDays,
   TransportPortMode,
   UpdateChannel,
@@ -310,6 +312,8 @@ function App() {
     return 216;
   });
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isCapturingEdgeSwitchHotkey, setIsCapturingEdgeSwitchHotkey] =
     useState(false);
@@ -924,6 +928,7 @@ function App() {
   const machineRole = layout?.machineRole ?? "unset";
   const language = layout?.language ?? "cn";
   const themeMode = layout?.themeMode ?? "system";
+  const themePreset: ThemePreset = layout?.themePreset ?? "ocean";
   const updateChannel = layout?.updateChannel ?? "stable";
   const resolvedTheme = resolveTheme(themeMode, systemTheme);
   const ui = TEXT[language];
@@ -995,7 +1000,7 @@ function App() {
       ? "macos-overlay-chrome"
       : "";
   const isLayoutActive = currentTab === "layout";
-  const shellClassName = `app-shell ${chromeClassName} ${isLayoutActive ? "layout-active" : ""} theme-${resolvedTheme}`;
+  const shellClassName = `app-shell ${chromeClassName} ${isLayoutActive ? "layout-active" : ""} theme-${resolvedTheme} theme-preset-${themePreset}`;
 
   function handleWindowDragPointerDown(event: ReactPointerEvent<HTMLElement>) {
     if (event.button !== 0 || !isTauri()) {
@@ -1108,6 +1113,7 @@ function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme;
+    document.documentElement.dataset.themePreset = themePreset;
     document.documentElement.style.colorScheme = resolvedTheme;
 
     if (isTauri()) {
@@ -1122,7 +1128,29 @@ function App() {
           // Native theme sync is best-effort; CSS classes still drive the UI.
         });
     }
-  }, [resolvedTheme, themeMode]);
+  }, [resolvedTheme, themeMode, themePreset]);
+
+  useEffect(() => {
+    if (!themeMenuOpen) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!themeMenuRef.current?.contains(event.target as Node)) {
+        setThemeMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setThemeMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [themeMenuOpen]);
 
   const checkUpdateAutomatically = useEffectEvent(async (channel: UpdateChannel) => {
     const request = ++updateCheckRequest.current;
@@ -2010,6 +2038,13 @@ function App() {
     updateLayout((layoutState) => ({
       ...layoutState,
       themeMode,
+    }));
+  }
+
+  function setThemePreset(themePreset: ThemePreset) {
+    updateLayout((layoutState) => ({
+      ...layoutState,
+      themePreset,
     }));
   }
 
@@ -3398,6 +3433,76 @@ function App() {
             </div>
 
             <div className="header-actions">
+              <div className="header-theme-wrap" ref={themeMenuRef}>
+                <button
+                  type="button"
+                  className={`header-theme-pill ${themeMenuOpen ? "open" : ""}`}
+                  aria-expanded={themeMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setThemeMenuOpen((open) => !open)}
+                  title={
+                    language === "cn"
+                      ? `外观与主题 · ${themePresetLabel(themePreset, "cn")}`
+                      : `Theme · ${themePresetLabel(themePreset, "en")}`
+                  }
+                >
+                  <span
+                    className="theme-dot"
+                    style={{
+                      background:
+                        THEME_PRESETS.find((item) => item.id === themePreset)?.swatch ??
+                        "#0a84ff",
+                    }}
+                  />
+                  <span>{themePresetLabel(themePreset, language)}</span>
+                </button>
+                {themeMenuOpen ? (
+                  <div className="header-theme-popover" role="menu">
+                    <div className="theme-popover-section">
+                      <span className="theme-popover-label">
+                        {language === "cn" ? "外观模式" : "Appearance"}
+                      </span>
+                      <div className="segmented-control theme-popover-seg">
+                        {(["system", "dark", "light"] as ThemeMode[]).map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            className={themeMode === mode ? "active" : ""}
+                            onClick={() => setThemeMode(mode)}
+                          >
+                            {mode === "system"
+                              ? ui.settings.system
+                              : mode === "dark"
+                                ? ui.settings.dark
+                                : ui.settings.light}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="theme-popover-section">
+                      <span className="theme-popover-label">
+                        {language === "cn" ? "主题配色" : "Palette"}
+                      </span>
+                      <div className="theme-swatch-list">
+                        {THEME_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`theme-swatch-pill ${themePreset === preset.id ? "active" : ""}`}
+                            onClick={() => setThemePreset(preset.id)}
+                          >
+                            <span
+                              className="theme-dot"
+                              style={{ background: preset.swatch }}
+                            />
+                            <span>{language === "cn" ? preset.cn : preset.en}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
               <span className="header-role-label">
                 {language === "cn" ? "本机角色:" : "Role:"}
               </span>
@@ -4930,6 +5035,35 @@ function App() {
                             </button>
                           ),
                         )}
+                      </div>
+                    </div>
+
+                    <div className="settings-group-row settings-group-row-wrap">
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "主题配色" : "Color Theme"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "可随时切换经典蓝、极光紫、森系绿、石墨灰或暖阳琥珀"
+                            : "Customize workspace surface and accent palette"}
+                        </span>
+                      </div>
+                      <div className="theme-swatch-row">
+                        {THEME_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`theme-swatch-pill ${themePreset === preset.id ? "active" : ""}`}
+                            onClick={() => setThemePreset(preset.id)}
+                          >
+                            <span
+                              className="theme-dot"
+                              style={{ background: preset.swatch }}
+                            />
+                            <span>{language === "cn" ? preset.cn : preset.en}</span>
+                          </button>
+                        ))}
                       </div>
                     </div>
 

@@ -348,6 +348,8 @@ struct LayoutState {
     language: String,
     #[serde(default = "default_theme_mode")]
     theme_mode: String,
+    #[serde(default = "default_theme_preset")]
+    theme_preset: String,
     #[serde(default)]
     update_channel: updates::UpdateChannel,
     #[serde(default = "default_performance_monitor")]
@@ -6209,6 +6211,7 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         input_protection: Default::default(),
         language: default_language(),
         theme_mode: default_theme_mode(),
+        theme_preset: default_theme_preset(),
         update_channel: Default::default(),
         performance_monitor: default_performance_monitor(),
         transport_port_mode: default_transport_port_mode(),
@@ -6271,6 +6274,7 @@ fn detect_fallback_layout() -> LayoutState {
         input_protection: Default::default(),
         language: default_language(),
         theme_mode: default_theme_mode(),
+        theme_preset: default_theme_preset(),
         update_channel: Default::default(),
         performance_monitor: default_performance_monitor(),
         transport_port_mode: default_transport_port_mode(),
@@ -6595,6 +6599,7 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         input_protection: InputProtection::default(),
         language: normalize_language(&saved_layout.language),
         theme_mode: normalize_theme_mode(&saved_layout.theme_mode),
+        theme_preset: normalize_theme_preset(&saved_layout.theme_preset),
         update_channel: saved_layout.update_channel,
         performance_monitor: saved_layout.performance_monitor,
         transport_port_mode: normalize_transport_port_mode(&saved_layout.transport_port_mode),
@@ -6909,6 +6914,10 @@ fn default_language() -> String {
 
 fn default_theme_mode() -> String {
     "system".into()
+}
+
+fn default_theme_preset() -> String {
+    "ocean".into()
 }
 
 fn default_performance_monitor() -> bool {
@@ -7500,6 +7509,13 @@ fn normalize_theme_mode(theme_mode: &str) -> String {
     match theme_mode {
         "dark" | "light" | "system" => theme_mode.into(),
         _ => "system".into(),
+    }
+}
+
+fn normalize_theme_preset(theme_preset: &str) -> String {
+    match theme_preset {
+        "ocean" | "aurora" | "emerald" | "graphite" | "amber" => theme_preset.into(),
+        _ => "ocean".into(),
     }
 }
 
@@ -12411,6 +12427,7 @@ mod tests {
             file_transfer_enabled: true,
             language: "cn".into(),
             theme_mode: "system".into(),
+            theme_preset: "ocean".into(),
             update_channel: updates::UpdateChannel::Stable,
             performance_monitor: false,
             transport_port_mode: "auto".into(),

@@ -6,6 +6,8 @@ export type AppLanguage = 'cn' | 'en'
 
 export type ThemeMode = 'system' | 'dark' | 'light'
 
+export type ThemePreset = 'ocean' | 'aurora' | 'emerald' | 'graphite' | 'amber'
+
 export type TransportPortMode = 'auto' | 'fixed'
 
 export type UpdateChannel = 'stable' | 'beta'
@@ -95,6 +97,7 @@ export interface LayoutState {
   inputProtection?: InputProtection
   language: AppLanguage
   themeMode: ThemeMode
+  themePreset?: ThemePreset
   updateChannel: UpdateChannel
   performanceMonitor: boolean
   transportPortMode: TransportPortMode

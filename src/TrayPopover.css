@@ -7,6 +7,9 @@
 }
 
 .popover-card {
+  --accent-fill: #0a84ff;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --accent-ink: #93c5fd;
   width: 100%;
   height: 100%;
   border-radius: 16px;
@@ -21,11 +24,70 @@
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
 }
 
+.popover-card.theme-preset-aurora {
+  --accent-fill: #8b5cf6;
+  --accent-soft: rgba(139, 92, 246, 0.18);
+  --accent-ink: #ddd6fe;
+  background: rgba(21, 19, 36, 0.95);
+}
+
+.popover-card.theme-preset-emerald {
+  --accent-fill: #10b981;
+  --accent-soft: rgba(16, 185, 129, 0.17);
+  --accent-ink: #a7f3d0;
+  background: rgba(16, 26, 23, 0.95);
+}
+
+.popover-card.theme-preset-graphite {
+  --accent-fill: #3b82f6;
+  --accent-soft: rgba(148, 163, 184, 0.18);
+  --accent-ink: #e2e8f0;
+  background: rgba(24, 25, 28, 0.95);
+}
+
+.popover-card.theme-preset-amber {
+  --accent-fill: #f59e0b;
+  --accent-soft: rgba(245, 158, 11, 0.18);
+  --accent-ink: #fde68a;
+  background: rgba(26, 21, 16, 0.95);
+}
+
 .popover-card.theme-light {
+  --accent-fill: #007aff;
+  --accent-soft: rgba(0, 122, 255, 0.14);
+  --accent-ink: #0051a8;
   border-color: rgba(15, 23, 42, 0.12);
   background: rgba(250, 251, 255, 0.95);
   color: #141926;
   box-shadow: 0 16px 38px rgba(15, 23, 42, 0.16);
+}
+
+.popover-card.theme-light.theme-preset-aurora {
+  --accent-fill: #7c3aed;
+  --accent-soft: rgba(124, 58, 237, 0.12);
+  --accent-ink: #5b21b6;
+  background: rgba(248, 245, 255, 0.96);
+}
+
+.popover-card.theme-light.theme-preset-emerald {
+  --accent-fill: #059669;
+  --accent-soft: rgba(5, 150, 105, 0.12);
+  --accent-ink: #065f46;
+  background: rgba(242, 250, 247, 0.96);
+}
+
+.popover-card.theme-light.theme-preset-graphite {
+  --accent-fill: #475569;
+  --accent-soft: rgba(71, 85, 105, 0.13);
+  --accent-ink: #1e293b;
+  background: rgba(248, 249, 251, 0.96);
+}
+
+.popover-card.theme-light.theme-preset-amber {
+  --accent-fill: #d97706;
+  --accent-soft: rgba(217, 119, 6, 0.13);
+  --accent-ink: #92400e;
+  background: rgba(253, 249, 241, 0.96);
 }
 
 .popover-header {
@@ -452,7 +514,7 @@
 }
 
 .popover-switch[aria-pressed='true'] {
-  background: #6366f1;
+  background: var(--accent-fill);
 }
 
 .popover-switch[aria-pressed='true']::after {
@@ -485,9 +547,51 @@
 }
 
 .popover-seg button.active {
-  background: #4f46e5;
+  background: var(--accent-fill);
   color: #ffffff;
   font-weight: 500;
+}
+
+.popover-theme-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.popover-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.popover-swatch-dot {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  padding: 0;
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.popover-swatch-dot:hover {
+  transform: scale(1.12);
+}
+
+.popover-swatch-dot.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--accent-fill);
+}
+
+.theme-light .popover-swatch-dot {
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+.theme-light .popover-swatch-dot.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--accent-fill);
 }
 
 .popover-pairing-banner {

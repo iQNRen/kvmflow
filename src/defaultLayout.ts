@@ -27,6 +27,7 @@ export const defaultLayout: LayoutState = {
   transfersCleanupDays: 0,
   language: 'cn',
   themeMode: 'system',
+  themePreset: 'ocean',
   updateChannel: 'stable',
   performanceMonitor: false,
   transportPortMode: 'auto',

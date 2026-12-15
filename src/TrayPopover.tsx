@@ -22,6 +22,7 @@ import type { AppStateSnapshot, RuntimeStatus, SecondaryDisplayStatus } from './
 import type { AirdropRelayMode, LayoutState } from './types'
 import { BrandMark } from './BrandMark'
 import { DeviceGlyph } from './DeviceGlyph'
+import { THEME_PRESETS } from './theme'
 import './TrayPopover.css'
 
 function resolveTheme(themeMode: LayoutState['themeMode']): 'dark' | 'light' {
@@ -103,7 +104,9 @@ export default function TrayPopover() {
   const layout = snapshot?.layout
   const runtime = snapshot?.runtime
   const cn = (layout?.language ?? 'cn') === 'cn'
-  const theme = resolveTheme(layout?.themeMode ?? 'system')
+  const themeMode = layout?.themeMode ?? 'system'
+  const themePreset = layout?.themePreset ?? 'ocean'
+  const theme = resolveTheme(themeMode)
 
   async function mutateLayout(updater: (current: LayoutState) => LayoutState) {
     if (!layout || busy) return
@@ -252,7 +255,7 @@ export default function TrayPopover() {
 
   return (
     <div className="popover-viewport">
-      <div className={`popover-card ${theme === 'light' ? 'theme-light' : ''}`}>
+      <div className={`popover-card ${theme === 'light' ? 'theme-light' : ''} theme-preset-${themePreset}`}>
         <header className="popover-header">
           <div className="popover-brand">
             <BrandMark className="popover-brand-mark" />
@@ -542,6 +545,48 @@ export default function TrayPopover() {
                 </div>
               </div>
             ) : null}
+
+            <div className="popover-row">
+              <div className="popover-row-text">
+                <strong>{cn ? '外观与主题' : 'Appearance & Theme'}</strong>
+                <span>{cn ? '深浅模式与主题配色' : 'Mode & palette preset'}</span>
+              </div>
+              <div className="popover-theme-controls">
+                <div className="popover-seg" role="group">
+                  {(
+                    [
+                      ['system', cn ? '自动' : 'Auto'],
+                      ['dark', cn ? '深' : 'Dark'],
+                      ['light', cn ? '浅' : 'Light'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={themeMode === mode ? 'active' : ''}
+                      onClick={() => void mutateLayout((c) => ({ ...c, themeMode: mode }))}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="popover-swatches">
+                  {THEME_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`popover-swatch-dot ${themePreset === preset.id ? 'active' : ''}`}
+                      style={{ background: preset.swatch }}
+                      title={cn ? preset.cn : preset.en}
+                      aria-label={cn ? preset.cn : preset.en}
+                      onClick={() =>
+                        void mutateLayout((c) => ({ ...c, themePreset: preset.id }))
+                      }
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
 
             <div className="popover-row">
               <div className="popover-row-text">
