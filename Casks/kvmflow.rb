@@ -1,13 +1,13 @@
 cask "kvmflow" do
-  version "0.0.2"
+  version "0.0.3"
 
   on_arm do
-    sha256 "5b4f9059db08b60ff8a49862fb79e92949fceaf9fbb69fe736fcd16a6c78ad95"
+    sha256 "b41b45ec1d5a6dc00d62d0df1216c714f93848f9cd456082778b2506dbf0feb1"
     url "https://github.com/iqnren/kvmflow/releases/download/v#{version}/KVMFlow_#{version}_universal.dmg"
   end
 
   on_intel do
-    sha256 "5b4f9059db08b60ff8a49862fb79e92949fceaf9fbb69fe736fcd16a6c78ad95"
+    sha256 "b41b45ec1d5a6dc00d62d0df1216c714f93848f9cd456082778b2506dbf0feb1"
     url "https://github.com/iqnren/kvmflow/releases/download/v#{version}/KVMFlow_#{version}_universal.dmg"
   end
 
