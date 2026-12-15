@@ -214,6 +214,16 @@ typedef struct {
     atomic_bool stopped;
 } KVMFlowVDisplaySession;
 
+static void free_vdisplay_session(KVMFlowVDisplaySession *session) {
+    if (!session) return;
+    session->stream = nil;
+    session->delegate = nil;
+    session->virtual_display = nil;
+    session->display_queue = nil;
+    session->capture_queue = nil;
+    free(session);
+}
+
 static void write_err(char *err_buf, size_t err_len, const char *msg) {
     if (!err_buf || err_len == 0 || !msg) return;
     snprintf(err_buf, err_len, "%s", msg);
@@ -300,7 +310,7 @@ void *kvmflow_vdisplay_start(
 
             CGVirtualDisplay *vd = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
             if (!vd) {
-                free(session);
+                free_vdisplay_session(session);
                 write_err(err_buf, err_len, "创建 macOS 虚拟显示器失败（当前系统环境不支持 CGVirtualDisplay）。");
                 return NULL;
             }
@@ -342,16 +352,14 @@ void *kvmflow_vdisplay_start(
             dispatch_semaphore_signal(contentSem);
         }];
         if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
-            session->virtual_display = nil;
-            free(session);
+            free_vdisplay_session(session);
             write_err(err_buf, err_len, "等待 macOS ScreenCaptureKit 枚举显示器超时。");
             return NULL;
         }
         if (contentError || !targetDisplay) {
             const char *detail = contentError ? contentError.localizedDescription.UTF8String : "未找到新建的虚拟显示器。";
             write_err(err_buf, err_len, detail);
-            session->virtual_display = nil;
-            free(session);
+            free_vdisplay_session(session);
             return NULL;
         }
 
@@ -371,6 +379,7 @@ void *kvmflow_vdisplay_start(
         } else {
             config.width = width & ~1;
             config.height = height & ~1;
+            config.scalesToFit = YES;
         }
         config.minimumFrameInterval = CMTimeMake(1, (int32_t)target_fps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
@@ -387,8 +396,7 @@ void *kvmflow_vdisplay_start(
         NSError *addErr = nil;
         if (![stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:session->capture_queue error:&addErr]) {
             write_err(err_buf, err_len, addErr ? addErr.localizedDescription.UTF8String : "添加 ScreenCaptureKit 输出流失败。");
-            session->virtual_display = nil;
-            free(session);
+            free_vdisplay_session(session);
             return NULL;
         }
 
@@ -400,8 +408,7 @@ void *kvmflow_vdisplay_start(
         }];
         if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || startErr) {
             write_err(err_buf, err_len, startErr ? startErr.localizedDescription.UTF8String : "启动屏幕捕获流失败。");
-            session->virtual_display = nil;
-            free(session);
+            free_vdisplay_session(session);
             return NULL;
         }
 
@@ -425,11 +432,7 @@ void kvmflow_vdisplay_stop(void *handle) {
             dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
             session->stream = nil;
         }
-        session->delegate = nil;
-        session->virtual_display = nil;
-        session->display_queue = nil;
-        session->capture_queue = nil;
-        free(session);
+        free_vdisplay_session(session);
     }
 }
 

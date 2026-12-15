@@ -4839,19 +4839,34 @@ fn position_popover_near_tray(
     app: &AppHandle,
     rect: tauri::Rect,
 ) {
-    let scale = window.scale_factor().unwrap_or(1.0);
+    let monitors = app.available_monitors().unwrap_or_default();
+    let target_monitor = monitors
+        .into_iter()
+        .find(|m| {
+            let raw_pos = rect.position.to_physical::<f64>(m.scale_factor());
+            let mp = m.position();
+            let ms = m.size();
+            let x0 = mp.x as f64;
+            let y0 = mp.y as f64;
+            raw_pos.x >= x0
+                && raw_pos.x <= x0 + ms.width as f64
+                && raw_pos.y >= y0
+                && raw_pos.y <= y0 + ms.height as f64
+        })
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    let scale = target_monitor
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
     let icon_pos = rect.position.to_logical::<f64>(scale);
     let icon_size = rect.size.to_logical::<f64>(scale);
 
     let mut x = icon_pos.x + icon_size.width / 2.0 - POPOVER_WIDTH / 2.0;
     let mut y = icon_pos.y + icon_size.height + 6.0;
 
-    if let Some(monitor) = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten())
-    {
+    if let Some(monitor) = target_monitor {
         let mon_scale = monitor.scale_factor();
         let mon_pos = monitor.position().to_logical::<f64>(mon_scale);
         let mon_size = monitor.size().to_logical::<f64>(mon_scale);

@@ -181,7 +181,7 @@ struct ActiveSession {
     broadcaster: Arc<FrameBroadcaster>,
     broadcaster_raw: *mut FrameBroadcaster,
     native_handle: usize,
-    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    stop_tx: Option<watch::Sender<bool>>,
     server_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -190,7 +190,13 @@ unsafe impl Send for ActiveSession {}
 impl Drop for ActiveSession {
     fn drop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
+        }
+        // Always join the HTTP/WebSocket server thread (which drains all
+        // spawned tasks as its runtime exits) BEFORE freeing the native session
+        // pointer so active WebSocket input handlers cannot use-after-free.
+        if let Some(handle) = self.server_thread.take() {
+            let _ = handle.join();
         }
         #[cfg(target_os = "macos")]
         if self.native_handle != 0 {
@@ -198,9 +204,6 @@ impl Drop for ActiveSession {
                 mac_ffi::kvmflow_vdisplay_stop(self.native_handle as *mut c_void);
             }
             self.native_handle = 0;
-        }
-        if let Some(handle) = self.server_thread.take() {
-            let _ = handle.join();
         }
         if !self.broadcaster_raw.is_null() {
             unsafe {
@@ -387,7 +390,7 @@ pub fn start(
             .map(|addr| addr.port())
             .unwrap_or(bind_port);
 
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
         let thread_token = token.clone();
         let thread_viewer_count = Arc::clone(&viewer_count);
         let thread_options = options.clone();
@@ -502,13 +505,13 @@ async fn run_http_ws_server(
     viewer_count: Arc<AtomicUsize>,
     native_handle: usize,
     upload_dir: Option<PathBuf>,
-    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
 ) {
     loop {
-        if stop_rx.try_recv().is_ok() {
+        if *stop_rx.borrow() {
             break;
         }
-        match tokio::time::timeout(std::time::Duration::from_millis(180), listener.accept()).await {
+        match tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept()).await {
             Err(_) => continue,
             Ok(Ok((stream, _peer_addr))) => {
                 let token = token.clone();
@@ -516,8 +519,9 @@ async fn run_http_ws_server(
                 let rx = frame_rx.clone();
                 let count = Arc::clone(&viewer_count);
                 let dir = upload_dir.clone();
+                let client_stop = stop_rx.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, token, options, rx, count, native_handle, dir).await;
+                    let _ = handle_connection(stream, token, options, rx, count, native_handle, dir, client_stop).await;
                 });
             }
             Ok(Err(_)) => break,
@@ -533,11 +537,16 @@ async fn handle_connection(
     viewer_count: Arc<AtomicUsize>,
     native_handle: usize,
     upload_dir: Option<PathBuf>,
+    stop_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
+    let header_timeout = std::time::Duration::from_secs(10);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
+    let read_req = tokio::time::timeout(header_timeout, reader.read_line(&mut request_line))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http request timeout"))??;
+    if read_req == 0 || request_line.len() > 8192 {
         return Ok(());
     }
     let mut parts = request_line.split_whitespace();
@@ -545,9 +554,12 @@ async fn handle_connection(
     let raw_target = parts.next().unwrap_or("/");
 
     let mut headers = HashMap::new();
-    loop {
+    for _ in 0..64 {
         let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        let n = tokio::time::timeout(header_timeout, reader.read_line(&mut line))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http header timeout"))??;
+        if n == 0 || line.len() > 8192 {
             break;
         }
         let trimmed = line.trim();
@@ -585,7 +597,12 @@ async fn handle_connection(
             return Ok(());
         }
         let mut body = vec![0_u8; content_len];
-        reader.read_exact(&mut body).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            reader.read_exact(&mut body),
+        )
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http upload timeout"))??;
         let raw_name = extract_query_param(query, "name").unwrap_or_default();
         let saved_name = save_mobile_upload(upload_dir.as_deref(), &raw_name, &body);
         let mut stream = reader.into_inner();
@@ -666,7 +683,7 @@ async fn handle_connection(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );
         stream.write_all(upgrade.as_bytes()).await?;
-        serve_ws_client(stream, frame_rx, viewer_count, native_handle).await?;
+        serve_ws_client(stream, frame_rx, viewer_count, native_handle, stop_rx).await?;
         return Ok(());
     }
 
@@ -686,6 +703,7 @@ async fn serve_ws_client(
     mut frame_rx: watch::Receiver<Option<Arc<Vec<u8>>>>,
     viewer_count: Arc<AtomicUsize>,
     native_handle: usize,
+    stop_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     struct ViewerGuard(Arc<AtomicUsize>);
     impl Drop for ViewerGuard {
@@ -716,20 +734,32 @@ async fn serve_ws_client(
         }
     });
 
-    while let Ok(Some((opcode, payload))) = read_ws_frame(&mut read_half).await {
-        match opcode {
-            0x8 => break, // Close
-            0x9 => {
-                // Ping ignored on split; browser handles keepalive cleanly
-            }
-            0x1 => {
-                if let Ok(text) = std::str::from_utf8(&payload) {
-                    if let Ok(msg) = serde_json::from_str::<ClientInputMessage>(text) {
-                        handle_client_input(native_handle, msg);
+    while !*stop_rx.borrow() {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            read_half.as_ref().readable(),
+        )
+        .await
+        {
+            Err(_) => continue,
+            Ok(Err(_)) => break,
+            Ok(Ok(())) => match read_ws_frame(&mut read_half).await {
+                Ok(Some((opcode, payload))) => match opcode {
+                    0x8 => break, // Close
+                    0x9 => {
+                        // Ping ignored on split; browser handles keepalive cleanly
                     }
-                }
-            }
-            _ => {}
+                    0x1 => {
+                        if let Ok(text) = std::str::from_utf8(&payload) {
+                            if let Ok(msg) = serde_json::from_str::<ClientInputMessage>(text) {
+                                handle_client_input(native_handle, msg);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => break,
+            },
         }
     }
 

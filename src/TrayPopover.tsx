@@ -276,8 +276,8 @@ export default function TrayPopover() {
                 <span>
                   {runtime?.started
                     ? cn
-                      ? `运行中 · UDP ${layout?.transportPort ?? 47833}`
-                      : `Active · UDP ${layout?.transportPort ?? 47833}`
+                      ? `运行中 · UDP ${runtime.discovery.port || layout?.transportPort || 47833}`
+                      : `Active · UDP ${runtime.discovery.port || layout?.transportPort || 47833}`
                     : cn
                       ? '已暂停共享'
                       : 'Sharing paused'}
