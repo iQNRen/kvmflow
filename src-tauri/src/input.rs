@@ -1531,6 +1531,7 @@ fn start_platform_capture(
                 }
             }
         }
+        let (drag_count_tx, drag_count_rx) = std::sync::mpsc::sync_channel::<()>(1);
         enable_macos_background_cursor_hide();
         let context = Arc::new(MacCaptureContext {
             quic_transport,
@@ -1561,14 +1562,25 @@ fn start_platform_capture(
             suppress_next_mouse_delta: AtomicBool::new(false),
             local_screen_points: Mutex::new(HashMap::new()),
             display_snapshots,
-            drag_count_at_left_down: std::sync::atomic::AtomicI64::new(
+            drag_count_at_left_down: Arc::new(std::sync::atomic::AtomicI64::new(
                 macos_appkit::change_count(),
-            ),
+            )),
+            drag_count_tx,
             pending_edge_drop: Mutex::new(None),
             local_left_held: AtomicBool::new(false),
             edge_dwell: Mutex::new(None),
             local_passthru_vks: Mutex::new(Vec::new()),
         });
+        {
+            let drag_count = Arc::clone(&context.drag_count_at_left_down);
+            let _ = thread::Builder::new()
+                .name("kvmflow-drag-pasteboard".into())
+                .spawn(move || {
+                    while drag_count_rx.recv().is_ok() {
+                        drag_count.store(macos_appkit::change_count(), Ordering::Relaxed);
+                    }
+                });
+        }
         let callback_context = Arc::clone(&context);
         let event_types = vec![
             CGEventType::MouseMoved,
@@ -1648,6 +1660,9 @@ fn start_platform_capture(
         tap.enable();
         let _ = ready_tx.send(Ok(()));
         let mut capture_suspended = false;
+        let mut recent_tap_timeouts: std::collections::VecDeque<Instant> =
+            std::collections::VecDeque::new();
+        let mut tap_backoff_until: Option<Instant> = None;
         while !stop.load(Ordering::Relaxed) {
             let suspend = crate::input_guard::suspend_for_session(&context.input_guard, context.remote_active.load(Ordering::Relaxed));
             if suspend != capture_suspended {
@@ -1668,6 +1683,22 @@ fn start_platform_capture(
                 let _ = CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::from_millis(100), false);
                 continue;
             }
+            if let Some(until) = tap_backoff_until {
+                if Instant::now() < until {
+                    let _ = CFRunLoop::run_in_mode(
+                        unsafe { kCFRunLoopDefaultMode },
+                        Duration::from_millis(100),
+                        false,
+                    );
+                    continue;
+                }
+                tap_backoff_until = None;
+                tap.enable();
+                for raw_tap in &raw_gesture_taps {
+                    raw_tap.enable();
+                }
+                log::warn!("macOS event tap resumed after timeout cooldown");
+            }
             let was_remote_active = context.remote_active.load(Ordering::Relaxed);
             let _ = CFRunLoop::run_in_mode(
                 unsafe { kCFRunLoopDefaultMode },
@@ -1680,16 +1711,27 @@ fn start_platform_capture(
             // macOS disables a tap whose callback ran too long or that idled out.
             // Without re-enabling it the mouse and keyboard silently freeze until
             // the app restarts, which is the classic "works, then sticks after a
-            // while" failure. Re-arm it as soon as we notice.
+            // while" failure. Re-arm it with a burst cooldown so repeated system
+            // stalls never trap local input in an endless timeout storm.
             if context.tap_disabled.swap(false, Ordering::Relaxed) {
-                // The disabled tap already lets local hardware input through.
-                // End the remote hold before rearming; flushing a pending move
-                // or heartbeat here would operate both machines at once (#45).
                 if context.remote_active.load(Ordering::Relaxed) {
                     return_to_local_macos(&context);
                 }
                 context.move_pending.store(false, Ordering::Relaxed);
                 if let Ok(mut request) = context.switch_request.lock() { *request = None; }
+                let now = Instant::now();
+                while recent_tap_timeouts
+                    .front()
+                    .is_some_and(|ts| now.duration_since(*ts) > Duration::from_secs(10))
+                {
+                    recent_tap_timeouts.pop_front();
+                }
+                recent_tap_timeouts.push_back(now);
+                if recent_tap_timeouts.len() >= 3 {
+                    tap_backoff_until = Some(now + Duration::from_secs(3));
+                    log::warn!("macOS event tap timed out repeatedly; backing off 3s to protect local input");
+                    continue;
+                }
                 tap.enable();
                 for raw_tap in &raw_gesture_taps {
                     raw_tap.enable();
@@ -3656,7 +3698,8 @@ struct MacCaptureContext {
     // of the last LOCAL left-button press. A left-drag that crosses the edge
     // with a HIGHER count means a drag session started during this hold, so
     // its files are captured here and sent when the button releases remotely.
-    drag_count_at_left_down: std::sync::atomic::AtomicI64,
+    drag_count_at_left_down: Arc<std::sync::atomic::AtomicI64>,
+    drag_count_tx: std::sync::mpsc::SyncSender<()>,
     pending_edge_drop: Mutex<Option<PendingEdgeDrop>>,
     /// The left button went down on this Mac before the pointer crossed; its
     /// release happens over the remote and must reach this Mac too.
@@ -5594,9 +5637,10 @@ fn handle_macos_event(
     let Some(active_target) = active.as_ref().cloned() else {
         drop(active);
         if matches!(event_type, CGEventType::LeftMouseDown) {
-            context
-                .drag_count_at_left_down
-                .store(macos_appkit::change_count(), Ordering::Relaxed);
+            // Never call AppKit/NSPasteboard synchronously inside a HID CGEventTap
+            // callback: WindowServer/TCC stalls can block the tap and freeze all
+            // macOS pointer & keyboard input. Sample off-thread instead.
+            let _ = context.drag_count_tx.try_send(());
         }
         // Releasing a drag that was pulled off a controlled machine: the files
         // are staged here, so place them in the folder under the cursor. Same

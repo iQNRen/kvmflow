@@ -208,6 +208,7 @@ typedef struct {
     CGVirtualDisplay *virtual_display;
     SCStream *stream;
     KVMFlowStreamDelegate *delegate;
+    dispatch_queue_t display_queue;
     dispatch_queue_t capture_queue;
     CGDirectDisplayID display_id;
     atomic_bool stopped;
@@ -254,11 +255,10 @@ void *kvmflow_vdisplay_start(
 ) {
     @autoreleasepool {
         if (!CGPreflightScreenCaptureAccess()) {
-            CGRequestScreenCaptureAccess();
             write_err(
                 err_buf,
                 err_len,
-                "需要 macOS「屏幕录制」权限才能共享无线副屏。请在 系统设置 > 隐私与安全性 > 屏幕录制 中勾选 KVMFlow 后重试。"
+                "需要 macOS「屏幕录制」权限才能共享无线副屏。请先点击「去授权」，或在 系统设置 > 隐私与安全性 > 屏幕录制 中勾选 KVMFlow 后重启应用。"
             );
             return NULL;
         }
@@ -276,14 +276,15 @@ void *kvmflow_vdisplay_start(
             return NULL;
         }
         atomic_init(&session->stopped, false);
-        session->capture_queue = dispatch_queue_create("io.github.iqnren.kvmflow.vdisplay", DISPATCH_QUEUE_SERIAL);
+        session->display_queue = dispatch_queue_create("io.github.iqnren.kvmflow.vdisplay.driver", DISPATCH_QUEUE_SERIAL);
+        session->capture_queue = dispatch_queue_create("io.github.iqnren.kvmflow.vdisplay.capture", DISPATCH_QUEUE_SERIAL);
 
         if (mirror_main) {
             session->display_id = CGMainDisplayID();
         } else {
             uint32_t scale = hi_dpi ? 2 : 1;
             CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
-            desc.queue = session->capture_queue;
+            desc.queue = session->display_queue;
             desc.name = @"KVMFlow Wireless Display";
             desc.maxPixelsWide = width * scale;
             desc.maxPixelsHigh = height * scale;
@@ -426,6 +427,7 @@ void kvmflow_vdisplay_stop(void *handle) {
         }
         session->delegate = nil;
         session->virtual_display = nil;
+        session->display_queue = nil;
         session->capture_queue = nil;
         free(session);
     }

@@ -3021,7 +3021,7 @@ fn stop_secondary_display(
     secondary_display::stop(&ip)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn request_screen_capture_permission() -> bool {
     secondary_display::screen_capture_permission_granted(true)
 }
