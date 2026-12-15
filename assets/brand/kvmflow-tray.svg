@@ -1,14 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
   <!-- Crisp macOS menu bar template glyph (18pt @2x = 36px):
-       two Apple displays with a tilted pointer flowing across. -->
-  <!-- Left display -->
-  <rect x="2" y="8" width="13" height="14" rx="2.8" fill="none" stroke="#000000" stroke-width="2"/>
-  <path d="M5.5 26 H11.5" stroke="#000000" stroke-width="2" stroke-linecap="round"/>
-
-  <!-- Right display (subtle inner fill-free outline) -->
-  <rect x="21" y="8" width="13" height="14" rx="2.8" fill="none" stroke="#000000" stroke-width="2"/>
-  <path d="M24.5 26 H30.5" stroke="#000000" stroke-width="2" stroke-linecap="round"/>
-
-  <!-- Crisp cursor arrow bridging the center gap cleanly -->
-  <path d="M15.2 10.8 L21.8 15.2 L18.4 16.1 L19.8 19.4 L18.1 20.1 L16.7 16.8 L15.2 18.8 Z" fill="#000000"/>
+       clean staggered screens with breathing room around a sharp flow arrow. -->
+  <path
+    d="M14.5 11.5 V9.5 C14.5 7.8 15.8 6.5 17.5 6.5 H29.5 C31.2 6.5 32.5 7.8 32.5 9.5 V19.5 C32.5 21.2 31.2 22.5 29.5 22.5 H25.5"
+    fill="none"
+    stroke="#000000"
+    stroke-width="2.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect
+    x="3.5"
+    y="15.5"
+    width="16"
+    height="13.5"
+    rx="3.2"
+    fill="none"
+    stroke="#000000"
+    stroke-width="2.5"
+  />
+  <path
+    d="M19.8 13.8 L27.8 10.8 L24.8 18.8 L22.6 16 Z"
+    fill="#000000"
+    stroke="#000000"
+    stroke-width="1"
+    stroke-linejoin="round"
+  />
 </svg>

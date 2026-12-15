@@ -1,68 +1,82 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- KVMFlow Apple Universal-Control inspired app icon:
-       two landscape displays bridged by a glowing continuity edge and pointer. -->
+  <!-- KVMFlow App Icon: Apple-grade staggered frosted glass displays & smooth pointer flow -->
   <defs>
-    <linearGradient id="bg-grad" x1="0.15" y1="0" x2="0.85" y2="1">
-      <stop offset="0" stop-color="#1E3A8A"/>
-      <stop offset="0.45" stop-color="#2563EB"/>
-      <stop offset="1" stop-color="#0F172A"/>
+    <linearGradient id="bg-base" x1="0.1" y1="0.05" x2="0.9" y2="0.95">
+      <stop offset="0" stop-color="#2563EB"/>
+      <stop offset="0.48" stop-color="#3730A3"/>
+      <stop offset="1" stop-color="#090D1A"/>
     </linearGradient>
-    <linearGradient id="top-sheen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.24"/>
-      <stop offset="0.42" stop-color="#FFFFFF" stop-opacity="0.03"/>
-      <stop offset="1" stop-color="#000000" stop-opacity="0.18"/>
+    <radialGradient id="bg-aura" cx="0.54" cy="0.42" r="0.55">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.48"/>
+      <stop offset="0.58" stop-color="#6366F1" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#090D1A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim-highlight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="0.32" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.22"/>
     </linearGradient>
-    <linearGradient id="screen-left" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.96"/>
-      <stop offset="1" stop-color="#DBEAFE" stop-opacity="0.88"/>
+    <linearGradient id="back-glass" x1="0.08" y1="0" x2="0.92" y2="1">
+      <stop offset="0" stop-color="#E0F2FE" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0.14"/>
     </linearGradient>
-    <linearGradient id="screen-right" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#93C5FD" stop-opacity="0.46"/>
-      <stop offset="1" stop-color="#60A5FA" stop-opacity="0.22"/>
+    <linearGradient id="back-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F0F9FF" stop-opacity="0.78"/>
+      <stop offset="1" stop-color="#7DD3FC" stop-opacity="0.24"/>
     </linearGradient>
-    <linearGradient id="bridge-glow" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#60A5FA" stop-opacity="0"/>
-      <stop offset="0.5" stop-color="#93C5FD" stop-opacity="1"/>
-      <stop offset="1" stop-color="#60A5FA" stop-opacity="0"/>
+    <linearGradient id="front-card" x1="0.08" y1="0" x2="0.92" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.99"/>
+      <stop offset="1" stop-color="#E0ECFF" stop-opacity="0.92"/>
     </linearGradient>
-    <filter id="cursor-shadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.48"/>
+    <linearGradient id="flow-arc" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="0.45" stop-color="#0EA5E9" stop-opacity="0.88"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.98"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#020617" flood-opacity="0.44"/>
     </filter>
-    <filter id="card-shadow" x="-15%" y="-15%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#020617" flood-opacity="0.32"/>
+    <filter id="pointer-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#0F172A" flood-opacity="0.48"/>
     </filter>
   </defs>
 
-  <!-- macOS squircle base -->
-  <rect x="72" y="72" width="880" height="880" rx="208" fill="url(#bg-grad)"/>
-  <rect x="72" y="72" width="880" height="880" rx="208" fill="url(#top-sheen)"/>
-  <rect x="76" y="76" width="872" height="872" rx="204" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="6"/>
+  <!-- macOS Squircle Base -->
+  <rect x="72" y="72" width="880" height="880" rx="208" fill="url(#bg-base)"/>
+  <rect x="72" y="72" width="880" height="880" rx="208" fill="url(#bg-aura)"/>
+  <rect x="75" y="75" width="874" height="874" rx="205" fill="none" stroke="url(#rim-highlight)" stroke-width="6"/>
 
-  <!-- Left primary display -->
+  <!-- Back Secondary Frosted Glass Display -->
   <g filter="url(#card-shadow)">
-    <rect x="148" y="344" width="328" height="252" rx="40" fill="url(#screen-left)"/>
-    <!-- Subtle base lip -->
-    <rect x="244" y="618" width="136" height="20" rx="10" fill="#FFFFFF" fill-opacity="0.72"/>
+    <rect x="412" y="236" width="416" height="306" rx="56" fill="url(#back-glass)" stroke="url(#back-stroke)" stroke-width="6"/>
   </g>
 
-  <!-- Right secondary display -->
+  <!-- Front Primary Luminous Display -->
   <g filter="url(#card-shadow)">
-    <rect x="548" y="344" width="328" height="252" rx="40" fill="url(#screen-right)" stroke="#E0F2FE" stroke-opacity="0.55" stroke-width="8"/>
-    <!-- Subtle monitor stand -->
-    <rect x="644" y="618" width="136" height="20" rx="10" fill="#E0F2FE" fill-opacity="0.42"/>
+    <rect x="196" y="454" width="416" height="306" rx="56" fill="url(#front-card)"/>
+    <rect x="198" y="456" width="412" height="302" rx="54" fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="4"/>
   </g>
 
-  <!-- Glowing Universal Control crossing channel -->
-  <rect x="504" y="324" width="16" height="292" rx="8" fill="url(#bridge-glow)"/>
+  <!-- Smooth Continuity Arc bridging Front -> Back -->
+  <path
+    d="M326 632 C390 526, 474 452, 608 386"
+    fill="none"
+    stroke="url(#flow-arc)"
+    stroke-width="30"
+    stroke-linecap="round"
+  />
 
-  <!-- Clean Apple-style pointer cursor crossing the edge -->
-  <g filter="url(#cursor-shadow)">
+  <!-- Crisp Symmetrical Flow Pointer -->
+  <g filter="url(#pointer-shadow)">
     <path
-      d="M448 394 L624 510 L542 528 L580 612 L536 632 L498 548 L448 606 Z"
+      d="M548 334 L708 322 L660 476 L622 414 L548 334 Z"
       fill="#FFFFFF"
-      stroke="#0F172A"
-      stroke-opacity="0.88"
-      stroke-width="14"
+    />
+    <path
+      d="M548 334 L708 322 L660 476 L622 414 Z"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-width="18"
       stroke-linejoin="round"
     />
   </g>
