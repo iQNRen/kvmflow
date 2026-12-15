@@ -294,7 +294,8 @@ export default function TrayPopover() {
         </header>
 
         <div className="popover-body">
-          {macPermissionNeeded ? (
+          <div className="popover-body-stack">
+            {macPermissionNeeded ? (
             <button
               type="button"
               className="popover-permission-banner"
@@ -554,6 +555,7 @@ export default function TrayPopover() {
                 aria-label={cn ? '开机自动启动' : 'Launch at Login'}
                 onClick={() => void handleToggleAutostart()}
               />
+            </div>
             </div>
           </div>
         </div>

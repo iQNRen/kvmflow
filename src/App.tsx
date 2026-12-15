@@ -298,6 +298,18 @@ function App() {
   >(() => localStorage.getItem(UPDATE_DISMISSED_VERSION_KEY));
   const [isPortable, setIsPortable] = useState(false);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("kvmflow.sidebarWidth"));
+      if (Number.isFinite(saved) && saved >= 176 && saved <= 340) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access failures.
+    }
+    return 216;
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isCapturingEdgeSwitchHotkey, setIsCapturingEdgeSwitchHotkey] =
     useState(false);
@@ -1005,6 +1017,42 @@ function App() {
       return;
     }
     void toggleMaximizeMainWindow();
+  }
+
+  function handleSidebarResizeStart(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = sidebarWidth;
+    setIsResizingSidebar(true);
+
+    const handleMove = (moveEvent: PointerEvent) => {
+      const nextWidth = Math.round(
+        Math.min(340, Math.max(176, startWidth + (moveEvent.clientX - startX))),
+      );
+      setSidebarWidth(nextWidth);
+    };
+
+    const handleEnd = (endEvent: PointerEvent) => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleEnd);
+      window.removeEventListener("pointercancel", handleEnd);
+      setIsResizingSidebar(false);
+      const finalWidth = Math.round(
+        Math.min(340, Math.max(176, startWidth + (endEvent.clientX - startX))),
+      );
+      try {
+        localStorage.setItem("kvmflow.sidebarWidth", String(finalWidth));
+      } catch {
+        // Ignore storage write failures.
+      }
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleEnd);
+    window.addEventListener("pointercancel", handleEnd);
   }
 
   function renderWindowTitlebar() {
@@ -3158,7 +3206,10 @@ function App() {
   return (
     <main className={shellClassName}>
       {renderWindowTitlebar()}
-      <div className="app-workspace-frame">
+      <div
+        className={`app-workspace-frame ${isResizingSidebar ? "resizing-sidebar" : ""}`}
+        style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
+      >
         <aside className="app-sidebar" aria-label="KVMFlow Navigation">
           <div
             className="sidebar-brand-zone"
@@ -3315,6 +3366,25 @@ function App() {
             </div>
           </div>
         </aside>
+
+        <div
+          className={`sidebar-resizer ${isResizingSidebar ? "active" : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={language === "cn" ? "拖动调整侧边栏宽度" : "Resize sidebar"}
+          aria-valuenow={sidebarWidth}
+          aria-valuemin={176}
+          aria-valuemax={340}
+          onPointerDown={handleSidebarResizeStart}
+          onDoubleClick={() => {
+            setSidebarWidth(216);
+            try {
+              localStorage.setItem("kvmflow.sidebarWidth", "216");
+            } catch {
+              // Ignore storage write failures.
+            }
+          }}
+        />
 
         <div className="app-content-column">
           <header

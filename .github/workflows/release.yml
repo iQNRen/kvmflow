@@ -287,10 +287,13 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            CARGO_ENCODED_RUSTFLAGS="$(node -e 'process.stdout.write(["-C","link-arg=/MANIFEST:EMBED","-C","link-arg=/MANIFESTDEPENDENCY:type=\x27win32\x27 name=\x27Microsoft.Windows.Common-Controls\x27 version=\x276.0.0.0\x27 processorArchitecture=\x27*\x27 publicKeyToken=\x276595b64144ccf1df\x27 language=\x27*\x27"].join("\x1f"))')"
-            export CARGO_ENCODED_RUSTFLAGS
+            flags="$(node -e 'process.stdout.write(["-C","link-arg=/MANIFEST:EMBED","-C","link-arg=/MANIFESTDEPENDENCY:type=\x27win32\x27 name=\x27Microsoft.Windows.Common-Controls\x27 version=\x276.0.0.0\x27 processorArchitecture=\x27*\x27 publicKeyToken=\x276595b64144ccf1df\x27 language=\x27*\x27"].join("\x1f"))')"
+            CARGO_ENCODED_RUSTFLAGS="$flags" cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+            cargo test --manifest-path src-tauri/Cargo.toml --bin kvmflow --locked
+            cargo test --manifest-path src-tauri/Cargo.toml -p kvmflow-input-helper --locked
+          else
+            cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
           fi
-          cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
 
       - name: Validate updater signing key
         shell: bash
