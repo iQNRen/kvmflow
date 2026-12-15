@@ -1,19 +1,4 @@
-fn configure_windows_test_manifest() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        // `muda` uses `TaskDialogIndirect`, which requires ComCtl32 v6.
-        // `tauri_build` embeds that manifest only for bin targets, not `--tests`.
-        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-        );
-    }
-}
-
 fn main() {
-    configure_windows_test_manifest();
     ensure_windows_input_helper_sidecar_placeholder();
     compile_macos_virtual_display();
     tauri_build::build()
@@ -31,11 +16,18 @@ fn compile_macos_virtual_display() {
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let obj_path = out_dir.join("virtual_display.o");
     let lib_path = out_dir.join("libkvmflow_virtual_display.a");
+    let clang_arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "x86_64",
+        Ok("aarch64") => "arm64",
+        other => panic!("unsupported macOS target arch: {other:?}"),
+    };
 
     let status = std::process::Command::new("clang")
         .args([
             "-c",
             "-O2",
+            "-arch",
+            clang_arch,
             "-fobjc-arc",
             "-Wall",
             "-Wextra",
