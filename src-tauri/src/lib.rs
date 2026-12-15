@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::HashMap,
     env, fs,
@@ -2844,10 +2846,10 @@ fn wake_device_wol(
 
 #[tauri::command(async)]
 fn pick_files_for_transfer(pick_folders: Option<bool>) -> Result<Vec<String>, String> {
-    let folders = pick_folders.unwrap_or(false);
+    let _folders = pick_folders.unwrap_or(false);
     #[cfg(target_os = "macos")]
     {
-        let script = if folders {
+        let script = if _folders {
             r#"set chosen to choose folder with multiple selections allowed
 set out to ""
 repeat with itemRef in chosen
@@ -2885,7 +2887,7 @@ return out"#
     }
     #[cfg(target_os = "windows")]
     {
-        let ps = if folders {
+        let ps = if _folders {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
         } else {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }"
@@ -4950,7 +4952,7 @@ fn open_external_url(url: &str) -> Result<(), String> {
         .map_err(|error| format!("failed to open URL: {error}"))
 }
 
-fn open_external_path(path: &PathBuf) -> Result<(), String> {
+fn open_external_path(path: &Path) -> Result<(), String> {
     let mut command = if cfg!(target_os = "macos") {
         let mut command = Command::new("open");
         command.arg(path);
@@ -6202,7 +6204,6 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: default_file_transfer_enabled(),
         transfers_cleanup_days: Default::default(),
-        #[cfg(any(target_os = "macos", test))]
         airdrop_relay: Default::default(),
         lock_sync: false,
         input_protection: Default::default(),
@@ -6265,7 +6266,6 @@ fn detect_fallback_layout() -> LayoutState {
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: default_file_transfer_enabled(),
         transfers_cleanup_days: Default::default(),
-        #[cfg(any(target_os = "macos", test))]
         airdrop_relay: Default::default(),
         lock_sync: false,
         input_protection: Default::default(),
@@ -6590,7 +6590,6 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         clipboard_paste_hotkey: default_clipboard_paste_hotkey(),
         file_transfer_enabled: saved_layout.file_transfer_enabled,
         transfers_cleanup_days: saved_layout.transfers_cleanup_days,
-        #[cfg(any(target_os = "macos", test))]
         airdrop_relay: saved_layout.airdrop_relay,
         lock_sync: saved_layout.lock_sync,
         input_protection: InputProtection::default(),

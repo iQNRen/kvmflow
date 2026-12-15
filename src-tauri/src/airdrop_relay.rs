@@ -13,15 +13,19 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    thread,
     time::Duration,
 };
+#[cfg(target_os = "macos")]
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "macos")]
 use tauri::Manager;
 
-use crate::{AppRuntime, Device};
+#[cfg(target_os = "macos")]
+use crate::AppRuntime;
+use crate::Device;
 
 /// `~/Downloads` is read this often. An AirDrop appears within this time of
 /// arriving; a file is sent once two reads in a row see the same size.

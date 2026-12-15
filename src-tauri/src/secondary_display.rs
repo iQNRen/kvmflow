@@ -1,6 +1,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use std::ffi::{c_void, CStr};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};

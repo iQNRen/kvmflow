@@ -4885,7 +4885,7 @@ fn handle_windows_mouse_move(context: &WindowsCaptureContext, x: f64, y: f64, in
     // to cross so the cursor slides onto the controlled machine. Activate the
     // target we parked when we armed the catcher.
     if active.is_none() {
-        if let Some(device_id) = crate::windows_drop_catcher::take_handoff() {
+        if let Some(_device_id) = crate::windows_drop_catcher::take_handoff() {
             let pending = context
                 .pending_drag_cross
                 .lock()

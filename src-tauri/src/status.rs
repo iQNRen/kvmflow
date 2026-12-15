@@ -5,12 +5,14 @@
 
 use std::{
     fmt::Write as _,
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime},
 };
+#[cfg(target_os = "macos")]
+use std::fs::OpenOptions;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
