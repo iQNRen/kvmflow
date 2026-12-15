@@ -54,6 +54,12 @@ export interface PairingStatus {
   detail: string
 }
 
+export interface MacosPermissionsStatus {
+  accessibility: boolean
+  inputMonitoring: boolean
+  screenRecording: boolean
+}
+
 export interface RuntimeStatus {
   started: boolean
   transport: NativeStageStatus
@@ -67,6 +73,7 @@ export interface RuntimeStatus {
   inputProtection?: InputProtectionStatus
   peerRtts?: Record<string, number>
   activeTargetDeviceId?: string | null
+  macosPermissions?: MacosPermissionsStatus
 }
 
 export interface ReceivedTransferEntry {

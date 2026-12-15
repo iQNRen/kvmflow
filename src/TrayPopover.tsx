@@ -7,15 +7,18 @@ import {
   loadAppState,
   openMainWindowTab,
   quitApp,
+  readSecondaryDisplayStatus,
   saveLayout,
   sendSecureAttention,
   setAutostart,
   setCursorLocked,
   startRuntime,
+  startSecondaryDisplay,
   stopRuntime,
+  stopSecondaryDisplay,
   switchToDevice,
 } from './desktopApi'
-import type { AppStateSnapshot, RuntimeStatus } from './runtime'
+import type { AppStateSnapshot, RuntimeStatus, SecondaryDisplayStatus } from './runtime'
 import type { AirdropRelayMode, LayoutState } from './types'
 import { BrandMark } from './BrandMark'
 import { DeviceGlyph } from './DeviceGlyph'
@@ -30,6 +33,8 @@ function resolveTheme(themeMode: LayoutState['themeMode']): 'dark' | 'light' {
 
 export default function TrayPopover() {
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null)
+  const [secondaryDisplay, setSecondaryDisplay] = useState<SecondaryDisplayStatus | null>(null)
+  const [displayCopied, setDisplayCopied] = useState(false)
   const [autostart, setAutostartState] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -41,11 +46,15 @@ export default function TrayPopover() {
       void Promise.all([
         loadAppState(),
         isAutostartEnabled().catch(() => false),
+        readSecondaryDisplayStatus().catch(() => null),
       ])
-        .then(([nextSnapshot, auto]) => {
+        .then(([nextSnapshot, auto, displayStatus]) => {
           if (!active) return
           setSnapshot(nextSnapshot)
           setAutostartState(auto)
+          if (displayStatus) {
+            setSecondaryDisplay(displayStatus)
+          }
         })
         .catch(() => {
           // Ignore transient errors while backend initializes
@@ -181,6 +190,53 @@ export default function TrayPopover() {
       setBusy(false)
     }
   }
+
+  async function handleToggleSecondaryDisplay() {
+    if (busy) return
+    setBusy(true)
+    try {
+      if (secondaryDisplay?.running) {
+        const next = await stopSecondaryDisplay()
+        setSecondaryDisplay(next)
+      } else {
+        const next = await startSecondaryDisplay({
+          width: secondaryDisplay?.width || 1920,
+          height: secondaryDisplay?.height || 1200,
+          hiDpi: secondaryDisplay?.hiDpi ?? true,
+          targetFps: secondaryDisplay?.targetFps || 45,
+          quality: 0.72,
+          mirrorMain: secondaryDisplay?.mirrorMain ?? false,
+          preferredPort: 0,
+        })
+        setSecondaryDisplay(next)
+      }
+    } catch {
+      void openMainWindowTab('displays')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleCopyDisplayUrl() {
+    const url = secondaryDisplay?.viewerUrl
+    if (!url) return
+    try {
+      await navigator.clipboard.writeText(url)
+      setDisplayCopied(true)
+      window.setTimeout(() => setDisplayCopied(false), 1800)
+    } catch {
+      void openMainWindowTab('displays')
+    }
+  }
+
+  const macPermissionNeeded =
+    isMac &&
+    ((runtime?.capture.state === 'error' &&
+      (runtime.capture.detail.includes('辅助功能') ||
+        runtime.capture.detail.includes('输入监控'))) ||
+      (runtime?.inject.state === 'error' &&
+        (runtime.inject.detail.includes('辅助功能') ||
+          runtime.inject.detail.includes('输入监控'))))
   const roleLabel =
     layout?.machineRole === 'client'
       ? cn
@@ -238,6 +294,21 @@ export default function TrayPopover() {
         </header>
 
         <div className="popover-body">
+          {macPermissionNeeded ? (
+            <button
+              type="button"
+              className="popover-permission-banner"
+              onClick={() => void openMainWindowTab('settings')}
+            >
+              <span>
+                {cn ? '⚠ macOS 输入权限尚未就绪' : '⚠ macOS permissions required'}
+              </span>
+              <span className="popover-permission-cta">
+                {cn ? '去处理 ›' : 'Fix ›'}
+              </span>
+            </button>
+          ) : null}
+
           {(runtime?.pairing.state === 'available' || runtime?.pairing.state === 'requested') &&
           runtime.pairing.code ? (
             <div className="popover-pairing-banner">
@@ -434,6 +505,43 @@ export default function TrayPopover() {
               />
             </div>
 
+            {secondaryDisplay?.supported ? (
+              <div className="popover-row">
+                <div className="popover-row-text">
+                  <strong>{cn ? '无线副屏' : 'Wireless Display'}</strong>
+                  <span>
+                    {secondaryDisplay.running
+                      ? cn
+                        ? `${secondaryDisplay.width}×${secondaryDisplay.height} · ${secondaryDisplay.viewerCount} 台已连`
+                        : `${secondaryDisplay.width}×${secondaryDisplay.height} · ${secondaryDisplay.viewerCount} live`
+                      : cn
+                        ? 'iPad/手机扫码变身扩展屏'
+                        : 'Extend display to tablet/phone'}
+                  </span>
+                </div>
+                <div className="popover-inline-controls">
+                  {secondaryDisplay.running && secondaryDisplay.viewerUrl ? (
+                    <button
+                      type="button"
+                      className="popover-mini-btn"
+                      onClick={() => void handleCopyDisplayUrl()}
+                      title={secondaryDisplay.viewerUrl}
+                    >
+                      {displayCopied ? (cn ? '已复制' : 'Copied') : cn ? '复制链接' : 'Copy'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="popover-switch"
+                    disabled={busy}
+                    aria-pressed={Boolean(secondaryDisplay.running)}
+                    aria-label={cn ? '无线副屏' : 'Wireless Display'}
+                    onClick={() => void handleToggleSecondaryDisplay()}
+                  />
+                </div>
+              </div>
+            ) : null}
+
             <div className="popover-row">
               <div className="popover-row-text">
                 <strong>{cn ? '开机自动启动' : 'Launch at Login'}</strong>
@@ -465,6 +573,13 @@ export default function TrayPopover() {
               onClick={() => void openMainWindowTab('devices')}
             >
               {cn ? '设备' : 'Devices'}
+            </button>
+            <button
+              type="button"
+              className="popover-nav-btn"
+              onClick={() => void openMainWindowTab('displays')}
+            >
+              {cn ? '副屏' : 'Display'}
             </button>
             <button
               type="button"

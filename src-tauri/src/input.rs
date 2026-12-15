@@ -423,6 +423,7 @@ pub(crate) fn set_global_toggle_registered(registered: bool) { GLOBAL_TOGGLE_REG
 pub(crate) fn set_runtime_toggle_sender(sender: Box<dyn Fn() + Send + Sync>) { let _ = RUNTIME_TOGGLE_SENDER.set(sender); }
 pub(crate) fn set_hotkey_recording(recording: bool) { HOTKEY_RECORDING.store(recording, Ordering::Relaxed); }
 pub(crate) fn hotkey_recording() -> bool { HOTKEY_RECORDING.load(Ordering::Relaxed) }
+#[allow(dead_code)]
 fn emit_runtime_toggle() { if let Some(sender) = RUNTIME_TOGGLE_SENDER.get() { sender(); } }
 pub(crate) fn set_clipboard_paste_sender(sender: ClipboardPasteSender) { let _ = CLIPBOARD_PASTE_SENDER.set(sender); }
 fn emit_clipboard_paste(target: ClipboardTarget) { if let Some(sender) = CLIPBOARD_PASTE_SENDER.get() { sender(target); } }
@@ -866,12 +867,14 @@ impl From<crate::shortcut_keys::Modifiers> for HotkeyModifiers {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 enum CapturedShortcut {
     Toggle,
     Switch(SwitchDirection),
     Paste,
 }
 
+#[allow(dead_code)]
 fn captured_shortcut(
     layout: &LayoutState,
     key: u16,
@@ -1392,6 +1395,28 @@ fn input_receive_status(layout: &LayoutState, request_permission: bool) -> Nativ
             normalize_quic_port(layout.transport_port, layout.quic_port)
         ),
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn accessibility_permission_granted(request_permission: bool) -> bool {
+    macos_accessibility_trusted(request_permission)
+}
+
+#[cfg(target_os = "macos")]
+pub fn input_monitoring_permission_granted(request_permission: bool) -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+
+    if unsafe { CGPreflightListenEventAccess() } {
+        return true;
+    }
+    if request_permission {
+        return unsafe { CGRequestListenEventAccess() };
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -3257,6 +3282,7 @@ pub(crate) fn dispatch_input_command_to_windows_helper(command: InputCommand) ->
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub(crate) fn dispatch_input_command_to_windows_helper(_command: InputCommand) -> bool {
     false
 }
@@ -3270,6 +3296,7 @@ pub(crate) fn close_windows_input_helper_pipe() {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub(crate) fn close_windows_input_helper_pipe() {}
 
 /// Logs (at most once every 10s, since a single mouse move floods many packets)
@@ -3431,6 +3458,7 @@ pub fn windows_input_pipe_available() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn windows_input_pipe_available() -> bool {
     false
 }
@@ -3592,6 +3620,7 @@ struct MacCaptureContext {
     main_window_visible: Arc<AtomicBool>,
     clipboard_target: Arc<Mutex<Option<ClipboardTarget>>>,
     input_events: Arc<AtomicU64>,
+    #[allow(dead_code)]
     targets: Vec<InputTarget>,
     switch_request: Arc<Mutex<Option<SwitchDirection>>>,
     input_guard: crate::input_guard::SharedGuard,
@@ -12189,7 +12218,7 @@ mod tests {
     #[test]
     fn fast_crossing_carries_entry_delta_into_remote() {
         let target = target_for_coordinate_tests();
-        let layout_state = Arc::new(Mutex::new(layout_for_target_tests()));
+        let _layout_state = Arc::new(Mutex::new(layout_for_target_tests()));
         let active = crossing_target(&[target], &[], 1919.0, 500.0, 40.0, 0.0)
             .expect("fast edge movement should cross");
 

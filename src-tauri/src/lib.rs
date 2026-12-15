@@ -74,6 +74,7 @@ use performance::PerformanceSample;
 use input_guard::{InputProtection, SharedGuard};
 
 const DISCOVERY_PORT: u16 = 47833;
+const DISCOVERY_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 47, 83);
 const TRANSPORT_PORT_MIN: u16 = 1024;
 const TRANSPORT_PORT_MAX: u16 = 65_535;
 // A peer that wanted the discovery port but found it taken drifts upward (see
@@ -136,8 +137,11 @@ const STREAM_ABORT_PREFIX: &str = "stream-resume:";
 const LOG_MAX_FILE_SIZE_BYTES: u128 = 1024 * 1024;
 const AUTOSTART_ARG: &str = "--kvmflow-autostart";
 const QUIT_EXISTING_ARG: &str = "--kvmflow-quit-existing";
+#[cfg(target_os = "windows")]
 const INSTALL_INPUT_SERVICE_ARG: &str = "--install-input-service";
+#[cfg(target_os = "windows")]
 const UNINSTALL_INPUT_SERVICE_ARG: &str = "--uninstall-input-service";
+#[cfg(target_os = "windows")]
 const HELPER_PATH_ARG: &str = "--helper-path";
 const RUNTIME_STATE_EVENT: &str = "runtime-state-changed";
 const LAYOUT_STATE_EVENT: &str = "layout-state-changed";
@@ -498,6 +502,26 @@ struct RuntimeStatus {
     peer_rtts: HashMap<String, u32>,
     #[serde(default)]
     active_target_device_id: Option<String>,
+    #[serde(default)]
+    macos_permissions: MacosPermissionsStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosPermissionsStatus {
+    accessibility: bool,
+    input_monitoring: bool,
+    screen_recording: bool,
+}
+
+impl Default for MacosPermissionsStatus {
+    fn default() -> Self {
+        Self {
+            accessibility: true,
+            input_monitoring: true,
+            screen_recording: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,6 +667,55 @@ struct FileTransferProgress {
     file_count: usize,
     done: bool,
     error: Option<String>,
+    direction: String,
+}
+
+fn resolve_transfer_peer_name(layout: &LayoutState, peer_id: &str) -> String {
+    layout
+        .devices
+        .iter()
+        .find(|device| device.id == peer_id)
+        .map(|device| device.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            layout
+                .paired_controllers
+                .iter()
+                .find(|controller| controller.id == peer_id)
+                .map(|controller| controller.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| "远端设备".into())
+}
+
+fn emit_receive_transfer_progress(
+    app: Option<&AppHandle>,
+    transfer_id: &str,
+    file_name: &str,
+    origin_name: &str,
+    received_bytes: u64,
+    total_bytes: u64,
+    done: bool,
+    error: Option<String>,
+) {
+    let Some(app) = app else {
+        return;
+    };
+    let _ = app.emit(
+        FILE_TRANSFER_PROGRESS_EVENT,
+        FileTransferProgress {
+            transfer_id: format!("recv-{transfer_id}"),
+            file_name: file_name.into(),
+            target_name: origin_name.into(),
+            sent_bytes: received_bytes,
+            total_bytes,
+            file_index: 1,
+            file_count: 1,
+            done,
+            error,
+            direction: "receive".into(),
+        },
+    );
 }
 
 // Carries what a per-file send needs to emit progress. Optional throughout the
@@ -675,6 +748,7 @@ impl FileTransferProgressReporter<'_> {
                 file_count: self.file_count,
                 done,
                 error,
+                direction: "send".into(),
             },
         );
     }
@@ -856,6 +930,7 @@ impl AppRuntime {
         runtime.clipboard = self.clipboard_status(layout);
         runtime.pairing = self.pairing_status_for_layout(layout);
         runtime.privilege = current_privilege_status();
+        runtime.macos_permissions = current_macos_permissions_status();
         if runtime.started && layout.machine_role == "server" {
             let protection = input_guard::snapshot(&self.input_guard);
             if !protection.capture_available {
@@ -1158,6 +1233,11 @@ impl AppRuntime {
         socket
             .set_broadcast(true)
             .map_err(|error| format!("failed to enable UDP broadcast: {error}"))?;
+        let _ = socket.set_multicast_loop_v4(false);
+        for local_ip in local_ipv4_addresses() {
+            let _ = socket.join_multicast_v4(&DISCOVERY_MULTICAST_V4, &local_ip);
+        }
+        let _ = socket.join_multicast_v4(&DISCOVERY_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED);
         socket
             .set_read_timeout(Some(Duration::from_millis(500)))
             .map_err(|error| format!("failed to set discovery read timeout: {error}"))?;
@@ -1657,14 +1737,48 @@ fn open_macos_permission_settings(target: String) -> Result<(), String> {
     }
     let url = match target.as_str() {
         "input_monitoring" | "listen_event" => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = input::input_monitoring_permission_granted(true);
+            }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
         }
         "screen_recording" | "screen_capture" => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = secondary_display::screen_capture_permission_granted(true);
+            }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         }
-        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        _ => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = input::accessibility_permission_granted(true);
+            }
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
     };
     open_external_url(url)
+}
+
+#[tauri::command]
+fn reset_macos_tcc_permissions() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        for service in ["Accessibility", "ListenEvent", "ScreenCapture"] {
+            let status = std::process::Command::new("/usr/bin/tccutil")
+                .args(["reset", service, "io.github.iqnren.kvmflow"])
+                .status()
+                .map_err(|error| format!("failed to run tccutil reset {service}: {error}"))?;
+            if !status.success() {
+                log::warn!("tccutil reset {service} exited with status {status}");
+            }
+        }
+        let _ = open_external_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1885,6 +1999,7 @@ fn start_runtime_inner(state: &AppRuntime) -> Result<RuntimeStatus, String> {
         input_protection: Default::default(),
         peer_rtts,
         active_target_device_id: input::active_remote_device_id(),
+        macos_permissions: current_macos_permissions_status(),
     };
 
     Ok(runtime.clone())
@@ -2803,6 +2918,40 @@ fn open_transfers_directory(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn reveal_transfer_entry(app: AppHandle, path: String) -> Result<(), String> {
+    let root = file_transfer_receive_root(&app)?;
+    let root_canon = fs::canonicalize(&root)
+        .map_err(|error| format!("无法访问接收目录 {}: {error}", root.display()))?;
+    let target_canon = fs::canonicalize(&path)
+        .map_err(|error| format!("无法定位已接收文件 {path}: {error}"))?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err("只允许定位接收目录内的文件。".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&target_canon)
+            .spawn()
+            .map_err(|error| format!("打开访达失败: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", target_canon.display()))
+            .spawn()
+            .map_err(|error| format!("打开资源管理器失败: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target_canon.parent().unwrap_or(&root_canon);
+        open_external_path(dir)
+    }
+}
+
+#[tauri::command]
 fn list_received_transfers(app: AppHandle) -> Result<Vec<ReceivedTransferEntry>, String> {
     let dir = file_transfer_receive_root(&app)?;
     if !dir.exists() {
@@ -3637,6 +3786,7 @@ pub fn handle_process_control_args() -> bool {
     false
 }
 
+#[cfg(target_os = "windows")]
 fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.windows(2)
         .find_map(|window| (window[0] == key).then(|| window[1].clone()))
@@ -4240,6 +4390,7 @@ pub fn run() {
                         input_protection: Default::default(),
                         peer_rtts: HashMap::new(),
                         active_target_device_id: None,
+                        macos_permissions: current_macos_permissions_status(),
                     };
                 }
                 sync_sleep_inhibitor(&runtime_ref, layout.prevent_sleep);
@@ -4423,6 +4574,7 @@ pub fn run() {
             read_diagnostic_info,
             open_log_directory,
             open_macos_permission_settings,
+            reset_macos_tcc_permissions,
             save_layout,
             cancel_file_transfer,
             paste_remote_clipboard,
@@ -4453,6 +4605,7 @@ pub fn run() {
             wake_device_wol,
             pick_files_for_transfer,
             open_transfers_directory,
+            reveal_transfer_entry,
             list_received_transfers,
             read_secondary_display_status,
             start_secondary_display,
@@ -4867,6 +5020,22 @@ fn default_runtime(layout: &LayoutState) -> RuntimeStatus {
         pairing: idle_pairing_status(),
         peer_rtts: HashMap::new(),
         active_target_device_id: None,
+        macos_permissions: current_macos_permissions_status(),
+    }
+}
+
+fn current_macos_permissions_status() -> MacosPermissionsStatus {
+    #[cfg(target_os = "macos")]
+    {
+        MacosPermissionsStatus {
+            accessibility: input::accessibility_permission_granted(false),
+            input_monitoring: input::input_monitoring_permission_granted(false),
+            screen_recording: secondary_display::screen_capture_permission_granted(false),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        MacosPermissionsStatus::default()
     }
 }
 
@@ -9369,7 +9538,20 @@ fn handle_file_transfer_packet(
         packet.drag_drop,
         packet.drop_to_desktop,
     );
-    handle_decoded_file_transfer_packet_with_caps(
+    let notify_progress = !packet.clipboard_transfer && !packet.client_log && !packet.drag_drop;
+    let packet_meta = notify_progress.then(|| {
+        (
+            packet.transfer_id.clone(),
+            packet.file_name.clone(),
+            resolve_transfer_peer_name(layout, &packet.origin_id),
+            packet.kind.clone(),
+            packet.offset,
+            packet.data.len() as u64,
+            packet.total_bytes,
+            packet.chunk_index,
+        )
+    });
+    let ok = handle_decoded_file_transfer_packet_with_caps(
         packet,
         layout,
         local_peer_id,
@@ -9377,7 +9559,57 @@ fn handle_file_transfer_packet(
         &receive_root,
         drop_root.as_deref(),
         true,
-    )
+    );
+    if ok {
+        if let Some((tid, fname, oname, kind, offset, chunk_len, total_bytes, chunk_index)) =
+            packet_meta
+        {
+            match kind.as_str() {
+                "start" => emit_receive_transfer_progress(
+                    Some(app),
+                    &tid,
+                    &fname,
+                    &oname,
+                    0,
+                    total_bytes,
+                    false,
+                    None,
+                ),
+                "chunk" if chunk_index % 4 == 0 => emit_receive_transfer_progress(
+                    Some(app),
+                    &tid,
+                    &fname,
+                    &oname,
+                    offset.saturating_add(chunk_len),
+                    total_bytes,
+                    false,
+                    None,
+                ),
+                "finish" => emit_receive_transfer_progress(
+                    Some(app),
+                    &tid,
+                    &fname,
+                    &oname,
+                    total_bytes,
+                    total_bytes,
+                    true,
+                    None,
+                ),
+                "abort" => emit_receive_transfer_progress(
+                    Some(app),
+                    &tid,
+                    &fname,
+                    &oname,
+                    offset,
+                    total_bytes,
+                    true,
+                    Some("发送已取消".into()),
+                ),
+                _ => {}
+            }
+        }
+    }
+    ok
 }
 
 fn file_transfer_receive_root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -10180,6 +10412,22 @@ async fn handle_raw_file_stream(
     }
 
     let mut received_bytes = resume_offset;
+    let notify_receive_progress =
+        !header.clipboard_transfer && !header.client_log && !header.drag_drop;
+    let origin_label = resolve_transfer_peer_name(&layout, &header.origin_id);
+    if notify_receive_progress {
+        emit_receive_transfer_progress(
+            app.as_ref(),
+            &header.transfer_id,
+            &file_name,
+            &origin_label,
+            received_bytes,
+            header.total_bytes,
+            false,
+            None,
+        );
+    }
+    let mut last_progress_emit = Instant::now();
     let mut writer = std::io::BufWriter::with_capacity(STREAM_TRANSFER_CHUNK_BYTES, file);
     let mut buffer = vec![0_u8; STREAM_TRANSFER_CHUNK_BYTES];
     let mut stream_failed = false;
@@ -10195,6 +10443,19 @@ async fn handle_raw_file_stream(
                     break;
                 }
                 received_bytes = received_bytes.saturating_add(take as u64);
+                if notify_receive_progress && last_progress_emit.elapsed() >= Duration::from_millis(120) {
+                    emit_receive_transfer_progress(
+                        app.as_ref(),
+                        &header.transfer_id,
+                        &file_name,
+                        &origin_label,
+                        received_bytes,
+                        header.total_bytes,
+                        false,
+                        None,
+                    );
+                    last_progress_emit = Instant::now();
+                }
                 if n > take {
                     stream_failed = true;
                     break;
@@ -10221,6 +10482,18 @@ async fn handle_raw_file_stream(
 
     if stream_failed || received_bytes != header.total_bytes {
         // Leave `.part` on disk so the next attempt resumes from `received_bytes`.
+        if notify_receive_progress {
+            emit_receive_transfer_progress(
+                app.as_ref(),
+                &header.transfer_id,
+                &file_name,
+                &origin_label,
+                received_bytes,
+                header.total_bytes,
+                true,
+                Some("传输未完成，下次可断点续传".into()),
+            );
+        }
         let _ = send.write_all(b"reject").await;
         let _ = send.finish();
         return;
@@ -10238,6 +10511,18 @@ async fn handle_raw_file_stream(
                     final_path.clone(),
                 );
             }
+            if notify_receive_progress {
+                emit_receive_transfer_progress(
+                    app.as_ref(),
+                    &header.transfer_id,
+                    &file_name,
+                    &origin_label,
+                    header.total_bytes,
+                    header.total_bytes,
+                    true,
+                    None,
+                );
+            }
             transport_packets.fetch_add(1, Ordering::Relaxed);
             log::info!(
                 "received raw file stream {} bytes={} resumed_from={} path={}",
@@ -10251,6 +10536,18 @@ async fn handle_raw_file_stream(
         }
         Err(error) => {
             log::warn!("raw file stream finalize failed: {error}");
+            if notify_receive_progress {
+                emit_receive_transfer_progress(
+                    app.as_ref(),
+                    &header.transfer_id,
+                    &file_name,
+                    &origin_label,
+                    received_bytes,
+                    header.total_bytes,
+                    true,
+                    Some(error.to_string()),
+                );
+            }
             let _ = send.write_all(b"reject").await;
             let _ = send.finish();
         }
@@ -11544,6 +11841,7 @@ fn broadcast_addrs_for_ips(base_port: u16, local_ips: &[Ipv4Addr]) -> Vec<String
     let mut addresses = Vec::new();
     for port in discovery_target_ports(base_port) {
         addresses.push(format!("255.255.255.255:{port}"));
+        addresses.push(format!("{DISCOVERY_MULTICAST_V4}:{port}"));
         for ip in local_ips {
             let [a, b, c, _] = ip.octets();
             addresses.push(format!("{a}.{b}.{c}.255:{port}"));
@@ -14182,5 +14480,20 @@ mod tests {
             "Ctrl + Alt + Del".into(),
         ]);
         assert_eq!(list, vec!["meta+tab".to_string(), "ctrl+alt+del".to_string()]);
+    }
+
+    #[test]
+    fn discovery_targets_include_kvmflow_multicast_group() {
+        let addrs = broadcast_addrs_for_ips(DISCOVERY_PORT, &[Ipv4Addr::new(192, 168, 1, 10)]);
+        assert!(addrs.contains(&format!("{DISCOVERY_MULTICAST_V4}:{DISCOVERY_PORT}")));
+        assert!(addrs.contains(&format!("{DISCOVERY_MULTICAST_V4}:{}", DISCOVERY_PORT + 1)));
+    }
+
+    #[test]
+    fn macos_permissions_default_allows_non_mac_platforms() {
+        let perms = MacosPermissionsStatus::default();
+        assert!(perms.accessibility);
+        assert!(perms.input_monitoring);
+        assert!(perms.screen_recording);
     }
 }

@@ -978,6 +978,9 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
   #dot{{width:8px;height:8px;border-radius:99px;background:#ef4444}}
   #dot.live{{background:#10b981;box-shadow:0 0 8px #10b981}}
   #kbd-input{{position:fixed;left:-9999px;top:0;opacity:0}}
+  #kbd-bar{{position:fixed;bottom:max(14px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);display:none;align-items:center;gap:6px;padding:6px 10px;border-radius:14px;background:rgba(18,22,31,0.84);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.14);z-index:25;max-width:95vw;overflow-x:auto}}
+  #kbd-bar.open{{display:flex}}
+  #kbd-bar button{{height:30px;padding:0 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.08);color:#fff;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap}}
 </style>
 </head>
 <body>
@@ -991,6 +994,16 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
   <button id="kbd-btn" type="button">键盘</button>
   <button id="zoom-btn" type="button" style="display:none">1.0×</button>
   <button id="fs-btn" type="button">全屏</button>
+</div>
+<div id="kbd-bar">
+  <button type="button" data-k="Escape">Esc</button>
+  <button type="button" data-k="Tab">Tab</button>
+  <button type="button" data-k="Backspace">⌫</button>
+  <button type="button" data-k="Enter">⏎</button>
+  <button type="button" data-k="ArrowLeft">←</button>
+  <button type="button" data-k="ArrowUp">↑</button>
+  <button type="button" data-k="ArrowDown">↓</button>
+  <button type="button" data-k="ArrowRight">→</button>
 </div>
 <input id="file-up" type="file" multiple style="display:none" />
 <input id="kbd-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
@@ -1008,6 +1021,7 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
   const fileUp = document.getElementById('file-up');
   const zoomBtn = document.getElementById('zoom-btn');
   const kbdBtn = document.getElementById('kbd-btn');
+  const kbdBar = document.getElementById('kbd-bar');
   const fsBtn = document.getElementById('fs-btn');
   const kbdInput = document.getElementById('kbd-input');
 
@@ -1024,6 +1038,7 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
   let pointerStart = null;
   let downMoved = false;
   let frames = 0;
+  let rxBytes = 0;
   let fpsTimer = Date.now();
   let hudTimer = null;
   let busyDecode = false;
@@ -1084,9 +1099,20 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
   zoomBtn.onclick = () => {{ applyZoom(1.0); bumpHud(); }};
 
   kbdBtn.onclick = () => {{
-    kbdInput.focus();
+    const nextOpen = !kbdBar.classList.contains('open');
+    kbdBar.classList.toggle('open', nextOpen);
+    kbdBtn.classList.toggle('active', nextOpen);
+    if (nextOpen) kbdInput.focus();
     bumpHud();
   }};
+
+  kbdBar.querySelectorAll('button[data-k]').forEach((btn) => {{
+    btn.addEventListener('click', () => {{
+      const code = btn.getAttribute('data-k');
+      if (code) sendJson({{ type: 'key', code }});
+      bumpHud();
+    }});
+  }});
 
   fsBtn.onclick = () => {{
     if (!document.fullscreenElement) {{
@@ -1251,6 +1277,7 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
     if (busyDecode) {{ pendingBlob = blob; return; }}
     busyDecode = true;
     try {{
+      rxBytes += blob.size || 0;
       if (window.createImageBitmap) {{
         const bmp = await createImageBitmap(blob);
         if (cv.width !== bmp.width || cv.height !== bmp.height) {{
@@ -1259,12 +1286,28 @@ fn viewer_html(token: &str, options: &SecondaryDisplayOptions) -> String {
         }}
         ctx.drawImage(bmp, 0, 0);
         bmp.close();
+      }} else {{
+        const url = URL.createObjectURL(blob);
+        try {{
+          const img = new Image();
+          img.src = url;
+          await img.decode();
+          if (cv.width !== img.naturalWidth || cv.height !== img.naturalHeight) {{
+            cv.width = img.naturalWidth;
+            cv.height = img.naturalHeight;
+          }}
+          ctx.drawImage(img, 0, 0);
+        }} finally {{
+          URL.revokeObjectURL(url);
+        }}
       }}
       frames++;
       const now = Date.now();
       if (now - fpsTimer >= 1000) {{
-        stat.textContent = `${{cv.width}}×${{cv.height}} · ${{frames}} fps`;
+        const mbps = ((rxBytes * 8) / 1000000).toFixed(1);
+        stat.textContent = `${{cv.width}}×${{cv.height}} · ${{frames}} fps · ${{mbps}} Mbps`;
         frames = 0;
+        rxBytes = 0;
         fpsTimer = now;
       }}
     }} finally {{

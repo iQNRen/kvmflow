@@ -86,6 +86,13 @@ input,
 textarea,
 select {
   font: inherit;
+  font-family: inherit;
+  -webkit-font-smoothing: inherit;
+}
+
+button {
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 button:focus-visible,

@@ -2,6 +2,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+#[allow(dead_code)]
 pub(crate) struct FileBuffer {
     pub name: String,
     pub size: u64,

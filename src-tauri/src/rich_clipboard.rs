@@ -102,6 +102,7 @@ pub(crate) fn write_files(paths: &[String]) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn html_fragment(html: &str) -> Option<String> {
     let offset = |name: &str| {
         html.lines()

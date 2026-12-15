@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
@@ -55,9 +56,23 @@ typedef void (*KVMFlowFrameCallback)(
 @property (nonatomic, assign) void *callbackCtx;
 @property (nonatomic, assign) double jpegQuality;
 @property (nonatomic, assign) atomic_bool *stoppedFlag;
+@property (nonatomic, strong) CIContext *ciContext;
+@property (nonatomic, assign) CFTimeInterval lastEmittedAt;
 @end
 
 @implementation KVMFlowStreamDelegate
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _ciContext = [CIContext contextWithOptions:@{
+            kCIContextUseSoftwareRenderer: @NO,
+            kCIContextPriorityRequestLow: @NO,
+        }];
+        _lastEmittedAt = 0;
+    }
+    return self;
+}
 
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -74,6 +89,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return;
     }
 
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    BOOL hasDirtyRect = YES;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (attachments && CFArrayGetCount(attachments) > 0) {
         CFDictionaryRef dict = CFArrayGetValueAtIndex(attachments, 0);
@@ -86,7 +103,27 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                     return;
                 }
             }
+            CFArrayRef dirtyRects = CFDictionaryGetValue(dict, SCStreamFrameInfoDirtyRects);
+            if (dirtyRects) {
+                CFIndex dirtyCount = CFArrayGetCount(dirtyRects);
+                if (dirtyCount == 0) {
+                    hasDirtyRect = NO;
+                } else if (dirtyCount == 1) {
+                    CGRect rect = CGRectZero;
+                    CFDictionaryRef rectDict = CFArrayGetValueAtIndex(dirtyRects, 0);
+                    if (rectDict && CGRectMakeWithDictionaryRepresentation(rectDict, &rect)) {
+                        if (CGRectIsEmpty(rect)) {
+                            hasDirtyRect = NO;
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    // Skip unchanged idle desktop frames unless 1.5s elapsed (keepalive frame).
+    if (!hasDirtyRect && self.lastEmittedAt > 0 && (now - self.lastEmittedAt) < 1.5) {
+        return;
     }
 
     CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
@@ -94,17 +131,47 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return;
     }
 
+    uint32_t width = (uint32_t)CVPixelBufferGetWidth(pixelBuffer);
+    uint32_t height = (uint32_t)CVPixelBufferGetHeight(pixelBuffer);
+    NSData *jpegData = nil;
+
+    if (self.ciContext) {
+        CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (ciImage && cs) {
+            jpegData = [self.ciContext JPEGRepresentationOfImage:ciImage
+                                                      colorSpace:cs
+                                                         options:@{
+                (NSString *)kCGImageDestinationLossyCompressionQuality: @(self.jpegQuality),
+            }];
+        }
+        if (cs) {
+            CGColorSpaceRelease(cs);
+        }
+    }
+
+    if (jpegData && jpegData.length > 0) {
+        self.lastEmittedAt = now;
+        self.callback(
+            (const uint8_t *)jpegData.bytes,
+            (size_t)jpegData.length,
+            width,
+            height,
+            self.callbackCtx
+        );
+        return;
+    }
+
+    // Fallback to CoreGraphics ImageIO if CIContext returned nil
     CGImageRef cgImage = NULL;
     OSStatus vtStatus = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, NULL, &cgImage);
     if (vtStatus != noErr || !cgImage) {
         return;
     }
 
-    uint32_t width = (uint32_t)CGImageGetWidth(cgImage);
-    uint32_t height = (uint32_t)CGImageGetHeight(cgImage);
-    NSMutableData *jpegData = [[NSMutableData alloc] initWithCapacity:width * height / 6];
+    NSMutableData *fallbackData = [[NSMutableData alloc] initWithCapacity:width * height / 6];
     CGImageDestinationRef dest = CGImageDestinationCreateWithData(
-        (__bridge CFMutableDataRef)jpegData,
+        (__bridge CFMutableDataRef)fallbackData,
         CFSTR("public.jpeg"),
         1,
         NULL
@@ -115,10 +182,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             (__bridge NSString *)kCGImageDestinationOptimizeColorForSharing: @YES,
         };
         CGImageDestinationAddImage(dest, cgImage, (__bridge CFDictionaryRef)props);
-        if (CGImageDestinationFinalize(dest) && jpegData.length > 0) {
+        if (CGImageDestinationFinalize(dest) && fallbackData.length > 0) {
+            self.lastEmittedAt = now;
             self.callback(
-                (const uint8_t *)jpegData.bytes,
-                (size_t)jpegData.length,
+                (const uint8_t *)fallbackData.bytes,
+                (size_t)fallbackData.length,
                 width,
                 height,
                 self.callbackCtx
@@ -288,8 +356,21 @@ void *kvmflow_vdisplay_start(
 
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-        config.width = mirror_main ? (size_t)targetDisplay.width : width;
-        config.height = mirror_main ? (size_t)targetDisplay.height : height;
+        if (mirror_main) {
+            size_t capW = (size_t)targetDisplay.width;
+            size_t capH = (size_t)targetDisplay.height;
+            size_t maxW = width > 0 ? (size_t)width : 1920;
+            if (capW > maxW && capH > 0) {
+                capH = (capH * maxW) / capW;
+                capW = maxW;
+            }
+            config.width = capW & ~1;
+            config.height = capH & ~1;
+            config.scalesToFit = YES;
+        } else {
+            config.width = width & ~1;
+            config.height = height & ~1;
+        }
         config.minimumFrameInterval = CMTimeMake(1, (int32_t)target_fps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = YES;

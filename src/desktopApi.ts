@@ -60,6 +60,11 @@ const BROWSER_RUNTIME: RuntimeStatus = {
   inject: { state: 'stubbed', detail: STUB_DETAIL },
   clipboard: { state: 'stubbed', detail: STUB_DETAIL },
   privilege: { isElevated: false, canElevate: false, detail: STUB_DETAIL },
+  macosPermissions: {
+    accessibility: true,
+    inputMonitoring: true,
+    screenRecording: true,
+  },
   inputService: {
     installed: false,
     running: false,
@@ -210,6 +215,14 @@ export async function openMacosPermissionSettings(
   }
 
   await invoke('open_macos_permission_settings', { target })
+}
+
+export async function resetMacosTccPermissions(): Promise<void> {
+  if (!isTauri()) {
+    return
+  }
+
+  await invoke('reset_macos_tcc_permissions')
 }
 
 export async function stopRuntime(): Promise<RuntimeStatus> {
@@ -376,6 +389,13 @@ export async function openTransfersDirectory(): Promise<string> {
     return ''
   }
   return invoke<string>('open_transfers_directory')
+}
+
+export async function revealTransferEntry(path: string): Promise<void> {
+  if (!isTauri() || !path) {
+    return
+  }
+  await invoke('reveal_transfer_entry', { path })
 }
 
 export async function listReceivedTransfers(): Promise<ReceivedTransferEntry[]> {

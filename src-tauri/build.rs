@@ -47,6 +47,7 @@ fn compile_macos_virtual_display() {
     for framework in [
         "Cocoa",
         "CoreGraphics",
+        "CoreImage",
         "CoreMedia",
         "CoreVideo",
         "ImageIO",

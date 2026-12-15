@@ -335,6 +335,7 @@ struct PeerKey {
     public_key: String,
 }
 
+#[allow(dead_code)]
 pub fn start(
     preferred_port: u16,
     identity_dir: PathBuf,
@@ -360,6 +361,7 @@ pub fn start_with_raw_stream(
     )
 }
 
+#[allow(dead_code)]
 pub fn start_datagram_only(
     preferred_port: u16,
     identity_dir: PathBuf,

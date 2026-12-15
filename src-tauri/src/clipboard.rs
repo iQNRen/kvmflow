@@ -101,6 +101,7 @@ pub(crate) fn windows_clipboard_error(message: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum ClipboardContentHint {
     Image,
     Text,

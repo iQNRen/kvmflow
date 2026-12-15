@@ -4,6 +4,8 @@ import { InfoTip } from "./InfoTip";
 import {
   type CSSProperties,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   useEffect,
   useEffectEvent,
   useMemo,
@@ -41,8 +43,10 @@ import {
   relaunchApp,
   requestLanPairing,
   requestScreenCapturePermission,
+  resetMacosTccPermissions,
   resetPairing,
   restartAsAdmin,
+  revealTransferEntry,
   saveLayout,
   sendFilesToDevice,
   sendSecureAttention,
@@ -218,6 +222,10 @@ interface FileTransferProgressEntry {
   fileCount: number;
   done: boolean;
   error: string | null;
+  direction?: "send" | "receive";
+  startedAtMs?: number;
+  lastUpdatedMs?: number;
+  speedBytesPerSec?: number;
 }
 
 const INPUT_SERVICE_OFFER_DISMISSED_KEY = "kvmflow.inputServiceOfferDismissed";
@@ -322,6 +330,7 @@ function App() {
     useState<DisplayPresetId>("1920x1200");
   const [displayHiDpi, setDisplayHiDpi] = useState(true);
   const [displayFps, setDisplayFps] = useState<30 | 45 | 60>(45);
+  const [displayQuality, setDisplayQuality] = useState<0.55 | 0.72 | 0.88>(0.72);
   const [displayMirrorMain, setDisplayMirrorMain] = useState(false);
   const [isDisplayBusy, setIsDisplayBusy] = useState(false);
   const [remoteDisplayUrl, setRemoteDisplayUrl] = useState("");
@@ -423,26 +432,58 @@ function App() {
             if (!active) {
               return;
             }
-            setFileTransfers((current) => ({
-              ...current,
-              [payload.transferId]: payload,
-            }));
+            const now = Date.now();
+            setFileTransfers((current) => {
+              const previous = current[payload.transferId];
+              const startedAtMs = previous?.startedAtMs ?? now;
+              const prevBytes = previous?.sentBytes ?? 0;
+              const prevTime = previous?.lastUpdatedMs ?? startedAtMs;
+              const elapsedDelta = (now - prevTime) / 1000;
+              const totalElapsed = Math.max(0.15, (now - startedAtMs) / 1000);
+              const instantSpeed =
+                elapsedDelta >= 0.1 && payload.sentBytes > prevBytes
+                  ? (payload.sentBytes - prevBytes) / elapsedDelta
+                  : payload.sentBytes / totalElapsed;
+              const smoothedSpeed =
+                previous?.speedBytesPerSec && instantSpeed > 0
+                  ? previous.speedBytesPerSec * 0.55 + instantSpeed * 0.45
+                  : instantSpeed;
+              return {
+                ...current,
+                [payload.transferId]: {
+                  ...payload,
+                  startedAtMs,
+                  lastUpdatedMs: now,
+                  speedBytesPerSec: payload.done ? 0 : Math.max(0, smoothedSpeed),
+                },
+              };
+            });
             // A finished (or failed) toast lingers briefly, then disappears.
             if (payload.done) {
-              setSentHistory((prev) => {
-                const rest = prev.filter((item) => item.transferId !== payload.transferId);
-                return [
-                  {
-                    transferId: payload.transferId,
-                    fileName: payload.fileName,
-                    targetName: payload.targetName,
-                    totalBytes: payload.totalBytes,
-                    error: payload.error,
-                    finishedAtMs: Date.now(),
-                  },
-                  ...rest,
-                ].slice(0, 20);
-              });
+              if (payload.direction === "receive") {
+                if (!payload.error) {
+                  void listReceivedTransfers()
+                    .then((items) => {
+                      if (active) setReceivedTransfers(items);
+                    })
+                    .catch(() => {});
+                }
+              } else {
+                setSentHistory((prev) => {
+                  const rest = prev.filter((item) => item.transferId !== payload.transferId);
+                  return [
+                    {
+                      transferId: payload.transferId,
+                      fileName: payload.fileName,
+                      targetName: payload.targetName,
+                      totalBytes: payload.totalBytes,
+                      error: payload.error,
+                      finishedAtMs: Date.now(),
+                    },
+                    ...rest,
+                  ].slice(0, 20);
+                });
+              }
               const existing = removalTimers.get(payload.transferId);
               if (existing) {
                 clearTimeout(existing);
@@ -802,11 +843,13 @@ function App() {
 
     const intervalId = window.setInterval(refreshRuntime, 2000);
     document.addEventListener("visibilitychange", refreshRuntime);
+    window.addEventListener("focus", refreshRuntime);
 
     return () => {
       active = false;
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", refreshRuntime);
+      window.removeEventListener("focus", refreshRuntime);
     };
   }, []);
 
@@ -942,6 +985,28 @@ function App() {
   const isLayoutActive = currentTab === "layout";
   const shellClassName = `app-shell ${chromeClassName} ${isLayoutActive ? "layout-active" : ""} theme-${resolvedTheme}`;
 
+  function handleWindowDragPointerDown(event: ReactPointerEvent<HTMLElement>) {
+    if (event.button !== 0 || !isTauri()) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select, textarea, [role='button']")) {
+      return;
+    }
+    void startWindowDrag();
+  }
+
+  function handleWindowDragDoubleClick(event: ReactMouseEvent<HTMLElement>) {
+    if (!isTauri()) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select, textarea, [role='button']")) {
+      return;
+    }
+    void toggleMaximizeMainWindow();
+  }
+
   function renderWindowTitlebar() {
     if (!usesWindowsChrome) {
       return null;
@@ -1042,10 +1107,11 @@ function App() {
 
   useEffect(() => {
     if (!hasLoadedSnapshot || !isTauri()) return;
+    const requestRef = updateCheckRequest;
     const timerId = window.setTimeout(() => void checkUpdateAutomatically(updateChannel), 1200);
     return () => {
       window.clearTimeout(timerId);
-      updateCheckRequest.current++;
+      requestRef.current++;
     };
   }, [hasLoadedSnapshot, updateChannel]);
 
@@ -2111,7 +2177,7 @@ function App() {
           height: preset.height,
           hiDpi: displayHiDpi,
           targetFps: displayFps,
-          quality: 0.72,
+          quality: displayQuality,
           mirrorMain: displayMirrorMain,
           preferredPort: 0,
         });
@@ -2625,6 +2691,28 @@ function App() {
     }
   }
 
+  async function handleResetMacosPermissions() {
+    try {
+      await resetMacosTccPermissions();
+      const nextRuntime = await readRuntimeStatus().catch(() => null);
+      if (nextRuntime) {
+        setSnapshot((current) =>
+          current ? { ...current, runtime: nextRuntime } : current,
+        );
+      }
+      setFileTransferMessage({
+        text:
+          language === "cn"
+            ? "已重置旧签名授权记录，请在刚刚打开的「系统设置」中重新勾选 KVMFlow 后重启应用。"
+            : "Reset stale TCC grants. Re-enable KVMFlow in System Settings, then relaunch.",
+      });
+    } catch (error: unknown) {
+      setErrorMessage(
+        error instanceof Error ? error.message : ui.errors.updateRuntime,
+      );
+    }
+  }
+
   function renderInfoBanner(message: string) {
     return (
       <div className="info-banner" role="status">
@@ -2663,11 +2751,20 @@ function App() {
                 ? 100
                 : 0;
           const failed = Boolean(transfer.error);
+          const isReceive = transfer.direction === "receive";
           const status = failed
             ? ui.devices.fileTransferFailed
             : transfer.done
-              ? ui.devices.fileTransferSent
-              : ui.devices.fileTransferSending;
+              ? isReceive
+                ? language === "cn"
+                  ? "已接收"
+                  : "Received"
+                : ui.devices.fileTransferSent
+              : isReceive
+                ? language === "cn"
+                  ? "接收中"
+                  : "Receiving"
+                : ui.devices.fileTransferSending;
           const counter =
             transfer.fileCount > 1
               ? ` (${transfer.fileIndex}/${transfer.fileCount})`
@@ -2700,9 +2797,7 @@ function App() {
               <div className="file-transfer-toast-meta">
                 {failed
                   ? transfer.error
-                  : `${formatFileTransferBytes(transfer.sentBytes)} / ${formatFileTransferBytes(
-                      transfer.totalBytes,
-                    )} · ${transfer.targetName}`}
+                  : formatTransferProgressMeta(transfer, language)}
               </div>
             </div>
           );
@@ -2974,6 +3069,70 @@ function App() {
   const needsMacPermission =
     Boolean(runtimePermissionDetail) &&
     shouldOfferPermissionRelaunch(runtimePermissionDetail ?? "");
+  const macPermissions = runtime.macosPermissions ?? {
+    accessibility: !needsMacPermission,
+    inputMonitoring: !needsMacPermission,
+    screenRecording: Boolean(secondaryDisplay?.permissionGranted),
+  };
+  const macPermissionItems: Array<{
+    key: "accessibility" | "input_monitoring" | "screen_recording";
+    title: string;
+    description: string;
+    granted: boolean;
+    pendingRestart: boolean;
+  }> = [
+    {
+      key: "accessibility",
+      title: language === "cn" ? "辅助功能 (Accessibility)" : "Accessibility",
+      description:
+        language === "cn"
+          ? "跨端鼠标点击、键盘输入注入与全局切换控制。"
+          : "Inject remote clicks, keystrokes, and global cursor transitions.",
+      granted: macPermissions.accessibility,
+      pendingRestart:
+        macPermissions.accessibility &&
+        runtime.inject.state === "error" &&
+        shouldOfferPermissionRelaunch(runtime.inject.detail),
+    },
+    {
+      key: "input_monitoring",
+      title: language === "cn" ? "输入监控 (Input Monitoring)" : "Input Monitoring",
+      description:
+        language === "cn"
+          ? "主控端捕获本地鼠标键盘并跨屏发送到远端设备。"
+          : "Capture local mouse and keyboard events as Server.",
+      granted: macPermissions.inputMonitoring,
+      pendingRestart:
+        macPermissions.inputMonitoring &&
+        runtime.capture.state === "error" &&
+        shouldOfferPermissionRelaunch(runtime.capture.detail),
+    },
+    {
+      key: "screen_recording",
+      title: language === "cn" ? "屏幕录制 (Screen Recording)" : "Screen Recording",
+      description:
+        language === "cn"
+          ? "无线副屏功能需要捕获虚拟屏或主屏画面。"
+          : "Required only when streaming Wireless Secondary Display.",
+      granted:
+        macPermissions.screenRecording ||
+        Boolean(secondaryDisplay?.permissionGranted),
+      pendingRestart: false,
+    },
+  ];
+  const allCoreMacPermissionsReady =
+    macPermissionItems[0].granted &&
+    !macPermissionItems[0].pendingRestart &&
+    macPermissionItems[1].granted &&
+    !macPermissionItems[1].pendingRestart &&
+    !needsMacPermission;
+  const allMacPermissionsReady =
+    allCoreMacPermissionsReady && macPermissionItems[2].granted;
+  const missingMacPermissionCount = macPermissionItems.filter(
+    (item) => !item.granted || item.pendingRestart,
+  ).length;
+  const anyMacPendingRestart =
+    needsMacPermission || macPermissionItems.some((item) => item.pendingRestart);
   const isFocusPreset =
     !layout.clipboardSync &&
     !layout.fileTransferEnabled &&
@@ -2999,124 +3158,61 @@ function App() {
   return (
     <main className={shellClassName}>
       {renderWindowTitlebar()}
-      <header className="app-header" data-tauri-drag-region>
-        <div className="brand-lockup" data-tauri-drag-region>
-          {!isMacOverlay ? <BrandMark /> : null}
-          <div className="brand-copy" data-tauri-drag-region>
-            <div className="brand-title-row" data-tauri-drag-region>
-              <strong>KVMFlow</strong>
-              {needsMacPermission ? (
-                <button
-                  type="button"
-                  className="header-live-pill permission"
-                  onClick={() => {
-                    setSettingsCategory("network");
-                    setActiveTab("settings");
-                  }}
-                  title={runtimePermissionDetail ?? undefined}
-                >
-                  {language === "cn" ? "需系统授权 ›" : "Needs Permission ›"}
-                </button>
-              ) : (
-                <span className={`header-live-pill ${runtime.started ? "live" : ""}`}>
-                  {runtime.started
-                    ? language === "cn"
-                      ? "已就绪"
-                      : "Ready"
-                    : language === "cn"
-                      ? "已暂停"
-                      : "Paused"}
-                </span>
-              )}
-              {hasActionableUpdate && availableUpdate ? (
-                <button
-                  type="button"
-                  className="brand-update-badge"
-                  onClick={() => {
-                    setSettingsCategory("general");
-                    setActiveTab("settings");
-                  }}
-                  title={`${ui.settings.updateAvailable}: v${availableUpdate.version}`}
-                  aria-label={`${ui.settings.updateAvailable}: v${availableUpdate.version}`}
-                >
-                  <DownloadIcon />
-                </button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-
-        <div className="header-view-title" data-tauri-drag-region>
-          <span>{viewTitle}</span>
-        </div>
-
-        <div className="header-actions">
-          <span className="header-role-label">
-            {language === "cn" ? "本机角色:" : "Role:"}
-          </span>
-          <button
-            type="button"
-            className="header-role-pill"
-            disabled={isSaving}
-            onClick={() =>
-              void setMachineRole(machineRole === "client" ? "server" : "client")
-            }
-            title={
-              language === "cn"
-                ? "点击切换主控端 / 受控端"
-                : "Click to switch Server / Client"
-            }
-          >
-            {machineRole === "server"
-              ? language === "cn"
-                ? "主控端 (Server)"
-                : "Server"
-              : machineRole === "client"
-                ? language === "cn"
-                  ? "受控端 (Client)"
-                  : "Client"
-                : roleLabel}
-          </button>
-          <button
-            type="button"
-            className={`runtime-toggle-pill ${runtime.started ? "running" : "stopped"} ${
-              isRuntimePending ? "pending" : ""
-            }`}
-            onClick={() => void setRuntimeState(!runtime.started)}
-            disabled={isRuntimePending}
-            aria-label={
-              isRuntimePending
-                ? ui.common.pending
-                : runtime.started
-                  ? ui.common.stop
-                  : ui.common.start
-            }
-            title={
-              isRuntimePending
-                ? ui.common.pending
-                : runtime.started
-                  ? ui.common.stop
-                  : ui.common.start
-            }
-          >
-            {runtime.started ? <StopIcon /> : <PlayIcon />}
-            <span>
-              {isRuntimePending
-                ? ui.common.pending
-                : runtime.started
-                  ? language === "cn"
-                    ? "暂停"
-                    : "Pause"
-                  : language === "cn"
-                    ? "启动"
-                    : "Start"}
-            </span>
-          </button>
-        </div>
-      </header>
-
       <div className="app-workspace-frame">
         <aside className="app-sidebar" aria-label="KVMFlow Navigation">
+          <div
+            className="sidebar-brand-zone"
+            data-tauri-drag-region
+            onPointerDown={handleWindowDragPointerDown}
+            onDoubleClick={handleWindowDragDoubleClick}
+          >
+            <div className="brand-lockup" data-tauri-drag-region>
+              <BrandMark />
+              <div className="brand-copy" data-tauri-drag-region>
+                <div className="brand-title-row" data-tauri-drag-region>
+                  <strong>KVMFlow</strong>
+                  {needsMacPermission ? (
+                    <button
+                      type="button"
+                      className="header-live-pill permission"
+                      onClick={() => {
+                        setSettingsCategory("network");
+                        setActiveTab("settings");
+                      }}
+                      title={runtimePermissionDetail ?? undefined}
+                    >
+                      {language === "cn" ? "需系统授权 ›" : "Needs Permission ›"}
+                    </button>
+                  ) : (
+                    <span className={`header-live-pill ${runtime.started ? "live" : ""}`}>
+                      {runtime.started
+                        ? language === "cn"
+                          ? "已就绪"
+                          : "Ready"
+                        : language === "cn"
+                          ? "已暂停"
+                          : "Paused"}
+                    </span>
+                  )}
+                  {hasActionableUpdate && availableUpdate ? (
+                    <button
+                      type="button"
+                      className="brand-update-badge"
+                      onClick={() => {
+                        setSettingsCategory("general");
+                        setActiveTab("settings");
+                      }}
+                      title={`${ui.settings.updateAvailable}: v${availableUpdate.version}`}
+                      aria-label={`${ui.settings.updateAvailable}: v${availableUpdate.version}`}
+                    >
+                      <DownloadIcon />
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          </div>
+
           <nav className="sidebar-nav" aria-label="KVMFlow sections">
             {visibleTabs.map((tab) => {
               const label =
@@ -3220,7 +3316,83 @@ function App() {
           </div>
         </aside>
 
-        <div className="app-main-pane">
+        <div className="app-content-column">
+          <header
+            className="app-header"
+            data-tauri-drag-region
+            onPointerDown={handleWindowDragPointerDown}
+            onDoubleClick={handleWindowDragDoubleClick}
+          >
+            <div className="header-view-title" data-tauri-drag-region>
+              <span>{viewTitle}</span>
+            </div>
+
+            <div className="header-actions">
+              <span className="header-role-label">
+                {language === "cn" ? "本机角色:" : "Role:"}
+              </span>
+              <button
+                type="button"
+                className="header-role-pill"
+                disabled={isSaving}
+                onClick={() =>
+                  void setMachineRole(machineRole === "client" ? "server" : "client")
+                }
+                title={
+                  language === "cn"
+                    ? "点击切换主控端 / 受控端"
+                    : "Click to switch Server / Client"
+                }
+              >
+                {machineRole === "server"
+                  ? language === "cn"
+                    ? "主控端 (Server)"
+                    : "Server"
+                  : machineRole === "client"
+                    ? language === "cn"
+                      ? "受控端 (Client)"
+                      : "Client"
+                    : roleLabel}
+              </button>
+              <button
+                type="button"
+                className={`runtime-toggle-pill ${runtime.started ? "running" : "stopped"} ${
+                  isRuntimePending ? "pending" : ""
+                }`}
+                onClick={() => void setRuntimeState(!runtime.started)}
+                disabled={isRuntimePending}
+                aria-label={
+                  isRuntimePending
+                    ? ui.common.pending
+                    : runtime.started
+                      ? ui.common.stop
+                      : ui.common.start
+                }
+                title={
+                  isRuntimePending
+                    ? ui.common.pending
+                    : runtime.started
+                      ? ui.common.stop
+                      : ui.common.start
+                }
+              >
+                {runtime.started ? <StopIcon /> : <PlayIcon />}
+                <span>
+                  {isRuntimePending
+                    ? ui.common.pending
+                    : runtime.started
+                      ? language === "cn"
+                        ? "暂停"
+                        : "Pause"
+                      : language === "cn"
+                        ? "启动"
+                        : "Start"}
+                </span>
+              </button>
+            </div>
+          </header>
+
+          <div className="app-main-pane">
       {errorMessage ? renderErrorDialog(errorMessage) : null}
       {fileTransferMessage ? renderInfoBanner(fileTransferMessage.text) : null}
       {renderFileTransferToasts()}
@@ -4079,6 +4251,36 @@ function App() {
                     </div>
                   </div>
 
+                  <div className="settings-group-row">
+                    <div className="settings-row-label">
+                      <strong>{language === "cn" ? "画质档位" : "Stream Quality"}</strong>
+                      <span>
+                        {language === "cn"
+                          ? "Wi-Fi 拥挤时可选省流模式，高分阅读文本推荐高清"
+                          : "Lower bitrate for congested Wi-Fi or higher clarity for crisp text"}
+                      </span>
+                    </div>
+                    <div className="segmented-control">
+                      {(
+                        [
+                          [0.55, language === "cn" ? "省流" : "Low"],
+                          [0.72, language === "cn" ? "均衡" : "Balanced"],
+                          [0.88, language === "cn" ? "高清" : "High"],
+                        ] as const
+                      ).map(([q, label]) => (
+                        <button
+                          key={q}
+                          type="button"
+                          disabled={Boolean(secondaryDisplay?.running)}
+                          className={displayQuality === q ? "active" : ""}
+                          onClick={() => setDisplayQuality(q)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="settings-group-block displays-host-footer">
                     <button
                       type="button"
@@ -4393,7 +4595,9 @@ function App() {
                         <div className="settings-row-label" style={{ width: "100%" }}>
                           <div className="card-title-row">
                             <strong>
-                              {transfer.fileName} → {transfer.targetName}
+                              {transfer.direction === "receive"
+                                ? `${transfer.fileName} ← ${transfer.targetName}`
+                                : `${transfer.fileName} → ${transfer.targetName}`}
                             </strong>
                             <div className="inline-actions">
                               <span className="tag-pill">
@@ -4402,12 +4606,16 @@ function App() {
                                     ? "失败"
                                     : "Failed"
                                   : transfer.done
-                                    ? language === "cn"
-                                      ? "已完成"
-                                      : "Done"
+                                    ? transfer.direction === "receive"
+                                      ? language === "cn"
+                                        ? "已接收"
+                                        : "Received"
+                                      : language === "cn"
+                                        ? "已完成"
+                                        : "Done"
                                     : `${percent}%`}
                               </span>
-                              {!transfer.done ? (
+                              {!transfer.done && transfer.direction !== "receive" ? (
                                 <button
                                   type="button"
                                   className="secondary-button compact-button danger-button"
@@ -4426,6 +4634,11 @@ function App() {
                               style={{ width: `${percent}%` }}
                             />
                           </div>
+                          <span style={{ marginTop: 4 }}>
+                            {transfer.error
+                              ? transfer.error
+                              : formatTransferProgressMeta(transfer, language)}
+                          </span>
                         </div>
                       </div>
                     );
@@ -4527,7 +4740,11 @@ function App() {
                       <button
                         type="button"
                         className="secondary-button compact-button"
-                        onClick={() => void openTransfersDirectory()}
+                        onClick={() =>
+                          void revealTransferEntry(entry.path).catch(() =>
+                            openTransfersDirectory(),
+                          )
+                        }
                       >
                         {language === "cn" ? "在访达中显示" : "Reveal"}
                       </button>
@@ -5502,67 +5719,136 @@ function App() {
               <div className="settings-cat-grid">
                 {localPlatform.includes("mac") ? (
                   <section className="settings-section">
-                    <h3 className="settings-section-title">
-                      {language === "cn" ? "系统权限" : "System Permissions"}
-                    </h3>
+                    <div className="settings-section-head">
+                      <h3 className="settings-section-title">
+                        {language === "cn" ? "系统权限" : "System Permissions"}
+                      </h3>
+                      <span
+                        className={`perm-summary-pill ${
+                          allMacPermissionsReady
+                            ? "ready"
+                            : allCoreMacPermissionsReady
+                              ? "partial"
+                              : "missing"
+                        }`}
+                      >
+                        {allMacPermissionsReady
+                          ? language === "cn"
+                            ? "全部就绪 ✓"
+                            : "All Ready ✓"
+                          : language === "cn"
+                            ? `待处理 ${missingMacPermissionCount} 项`
+                            : `${missingMacPermissionCount} Action Needed`}
+                      </span>
+                    </div>
                     <div className="settings-group-card">
                       <div className="settings-group-row">
                         <div className="settings-row-label">
                           <strong>
-                            {needsMacPermission
+                            {allMacPermissionsReady
                               ? language === "cn"
-                                ? "辅助功能与输入监控未启用"
-                                : "Accessibility & Input Monitoring required"
-                              : language === "cn"
-                                ? "系统输入权限正常"
-                                : "Input Permissions Ready"}
+                                ? "所有系统权限已就绪"
+                                : "All System Permissions Granted"
+                              : anyMacPendingRestart
+                                ? language === "cn"
+                                  ? "系统权限待重启生效"
+                                  : "Relaunch Needed to Apply Permissions"
+                                : allCoreMacPermissionsReady
+                                  ? language === "cn"
+                                    ? "键鼠权限已就绪 · 仅缺屏幕录制"
+                                    : "Input Ready · Screen Recording Missing"
+                                  : language === "cn"
+                                    ? "需要启用 macOS 系统权限"
+                                    : "macOS System Permissions Required"}
                           </strong>
                           <span>
-                            {language === "cn"
-                              ? "一键打开对应系统设置开启 KVMFlow，授权后点击重启即可生效。"
-                              : "Open System Settings to enable KVMFlow, then relaunch."}
+                            {allMacPermissionsReady
+                              ? language === "cn"
+                                ? "辅助功能、输入监控与屏幕录制均已生效，跨端键鼠与无线副屏可直接使用。"
+                                : "Accessibility, Input Monitoring, and Screen Recording are active."
+                              : language === "cn"
+                                ? "「输入监控」与「屏幕录制」在系统设置中勾选后，需点击右侧「重启应用」才会更新状态；若系统里明明已勾选仍不生效，可点「重置异常授权」清理旧签名记录后重新勾选。"
+                                : "After toggling permissions in System Settings, click Relaunch so macOS applies them. If a toggle stays stuck after updating the app, use Reset Grants and re-enable."}
                           </span>
                         </div>
                         <div className="inline-actions">
-                          <button
-                            type="button"
-                            className="secondary-button compact-button"
-                            onClick={() =>
-                              void handleOpenMacosPermission("accessibility")
-                            }
-                          >
-                            {language === "cn" ? "打开辅助功能" : "Accessibility"}
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary-button compact-button"
-                            onClick={() =>
-                              void handleOpenMacosPermission("input_monitoring")
-                            }
-                          >
-                            {language === "cn" ? "打开输入监控" : "Input Monitoring"}
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary-button compact-button"
-                            onClick={() =>
-                              void handleOpenMacosPermission("screen_recording")
-                            }
-                          >
-                            {language === "cn" ? "打开屏幕录制" : "Screen Recording"}
-                          </button>
-                          <button
-                            type="button"
-                            className="primary-button compact-button"
-                            onClick={() => void handleRelaunchApp()}
-                            disabled={isAppRelaunchPending}
-                          >
-                            {isAppRelaunchPending
-                              ? ui.common.relaunching
-                              : ui.common.relaunch}
-                          </button>
+                          {!allMacPermissionsReady || anyMacPendingRestart ? (
+                            <>
+                              <button
+                                type="button"
+                                className="secondary-button compact-button"
+                                onClick={() => void handleResetMacosPermissions()}
+                              >
+                                {language === "cn"
+                                  ? "重置异常授权"
+                                  : "Reset Grants"}
+                              </button>
+                              <button
+                                type="button"
+                                className="primary-button compact-button"
+                                onClick={() => void handleRelaunchApp()}
+                                disabled={isAppRelaunchPending}
+                              >
+                                {isAppRelaunchPending
+                                  ? ui.common.relaunching
+                                  : ui.common.relaunch}
+                              </button>
+                            </>
+                          ) : null}
                         </div>
                       </div>
+
+                      {macPermissionItems.map((item) => (
+                        <div
+                          key={item.key}
+                          className="settings-group-row settings-permission-row"
+                        >
+                          <div className="settings-row-label">
+                            <strong>{item.title}</strong>
+                            <span>{item.description}</span>
+                          </div>
+                          <div className="inline-actions">
+                            {item.pendingRestart ? (
+                              <>
+                                <span className="perm-status-pill pending">
+                                  {language === "cn"
+                                    ? "已勾选 · 待重启"
+                                    : "Restart Required"}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="primary-button compact-button"
+                                  onClick={() => void handleRelaunchApp()}
+                                  disabled={isAppRelaunchPending}
+                                >
+                                  {isAppRelaunchPending
+                                    ? ui.common.relaunching
+                                    : ui.common.relaunch}
+                                </button>
+                              </>
+                            ) : item.granted ? (
+                              <span className="perm-status-pill ready">
+                                {language === "cn" ? "已授权 ✓" : "Granted ✓"}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="perm-status-pill missing">
+                                  {language === "cn" ? "未授权" : "Not Granted"}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="secondary-button compact-button"
+                                  onClick={() =>
+                                    void handleOpenMacosPermission(item.key)
+                                  }
+                                >
+                                  {language === "cn" ? "去开启 ›" : "Open ›"}
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </section>
                 ) : null}
@@ -5895,6 +6181,7 @@ function App() {
           </div>
         </section>
       ) : null}
+          </div>
         </div>
       </div>
 
@@ -6642,6 +6929,29 @@ function formatFileTransferBytes(bytes: number) {
     return `${(bytes / 1024).toFixed(1)} KiB`;
   }
   return `${bytes} B`;
+}
+
+function formatTransferProgressMeta(
+  transfer: FileTransferProgressEntry,
+  language: AppLanguage,
+) {
+  const base = `${formatFileTransferBytes(transfer.sentBytes)} / ${formatFileTransferBytes(
+    transfer.totalBytes,
+  )} · ${transfer.targetName}`;
+  if (transfer.done || !transfer.speedBytesPerSec || transfer.speedBytesPerSec < 1024) {
+    return base;
+  }
+  const speedText = `${formatFileTransferBytes(transfer.speedBytesPerSec)}/s`;
+  const remainingBytes = Math.max(0, transfer.totalBytes - transfer.sentBytes);
+  const etaSeconds = Math.ceil(remainingBytes / transfer.speedBytesPerSec);
+  if (remainingBytes > 0 && etaSeconds >= 1 && etaSeconds < 86400) {
+    const etaText =
+      etaSeconds >= 60
+        ? `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s`
+        : `${etaSeconds}s`;
+    return `${base} · ${speedText} (${language === "cn" ? `剩余 ~${etaText}` : `${etaText} left`})`;
+  }
+  return `${base} · ${speedText}`;
 }
 
 function updateStatusLabel(status: UpdateStatus, ui: AppText) {
