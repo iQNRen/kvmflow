@@ -113,9 +113,25 @@ pub(crate) fn spawn(app: tauri::AppHandle) {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    #[cfg(not(windows))]
+    fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
+        // On Unix a directory opened read-only can still have its times set.
+        fs::File::open(path)
+    }
+
     fn age(path: &Path, days: u64) {
-        // A directory opened read-only can still have its times set.
-        let file = fs::File::open(path).unwrap();
+        let file = open_for_mtime(path).unwrap();
         let when = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60 + 60);
         file.set_modified(when).unwrap();
     }
