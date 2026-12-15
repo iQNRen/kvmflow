@@ -1020,6 +1020,7 @@ mod tests {
         assert!(steps[0].starts_with("Start KVMFlow"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn missing_macos_permissions_come_before_anything_else() {
         let mut status = written("server", vec![local(), pc(true, true, "0.9.16")]);

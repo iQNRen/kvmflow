@@ -59,6 +59,7 @@ jobs:
         id: version
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
           REQUESTED_CHANNEL: ${{ inputs.channel || '' }}
           REQUESTED_BUMP: ${{ inputs.bump || '' }}
@@ -93,10 +94,23 @@ jobs:
             exit 0
           fi
 
-          latest_tag="$(git tag --list 'v*' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            | sort -Vr \
-            | head -n 1 || true)"
+          pkg_version="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          published_tag="$(gh release list \
+            --repo "$GITHUB_REPOSITORY" \
+            --exclude-drafts \
+            --exclude-pre-releases \
+            --limit 20 \
+            --json tagName \
+            --jq '[.[].tagName | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // ""' || true)"
+
+          latest_tag=""
+          if [[ -n "$published_tag" ]] && [[ -n "$pkg_version" ]]; then
+            latest_tag="$(printf '%s\n%s\n' "$published_tag" "v$pkg_version" | sort -Vr | head -n 1)"
+          elif [[ -n "$published_tag" ]]; then
+            latest_tag="$published_tag"
+          elif [[ -n "$pkg_version" ]]; then
+            latest_tag="v$pkg_version"
+          fi
 
           if [[ -z "$latest_tag" ]]; then
             version="0.1.0"
@@ -168,10 +182,10 @@ jobs:
           fi
 
           if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
-            if [[ -z "$latest_tag" ]]; then
-              notes_body="$(git log --pretty=format:'%s')"
-            else
+            if [[ -n "$latest_tag" ]] && git rev-parse -q --verify "refs/tags/$latest_tag" >/dev/null; then
               notes_body="$(git log "$latest_tag"..HEAD --pretty=format:'%s')"
+            else
+              notes_body="$(git log -n 30 --pretty=format:'%s')"
             fi
             notes_body="$(printf '%s\n' "$notes_body" \
               | grep -Ev '^Merge ' \
@@ -280,8 +294,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY is required to create signed updater artifacts."
-            exit 1
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; updater artifacts and latest.json will be skipped."
+            exit 0
           fi
 
           probe="$(mktemp)"
@@ -343,7 +357,7 @@ jobs:
           for (const file of ['package.json', 'src-tauri/tauri.conf.json']) {
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
             data.version = version;
-            if (file === 'src-tauri/tauri.conf.json' && channel === 'beta') {
+            if (file === 'src-tauri/tauri.conf.json' && channel === 'beta' && data.plugins?.updater) {
               data.plugins.updater.endpoints = [
                 'https://github.com/iqnren/kvmflow/releases/download/beta/latest.json',
               ];
@@ -359,6 +373,7 @@ jobs:
           NODE
 
       - name: Validate Apple signing secrets
+        id: apple_signing
         if: matrix.name == 'macos'
         shell: bash
         env:
@@ -373,6 +388,13 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [ -z "$APPLE_CERTIFICATE$APPLE_CERTIFICATE_PASSWORD$APPLE_SIGNING_IDENTITY" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "extra_args=--no-sign" >> "$GITHUB_OUTPUT"
+            echo "::warning::Apple signing secrets are not set; macOS bundles will be built without Developer ID / self-signed signing."
+            exit 0
+          fi
+
           missing=0
           require() {
             if [ -z "${!1:-}" ]; then
@@ -400,10 +422,14 @@ jobs:
             echo "::warning::No Apple notarization credentials set; the macOS build will be signed but NOT notarized (Gatekeeper warns on first open unless installed via the Homebrew cask)."
           fi
 
+          if [ "$missing" -eq 0 ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+          fi
           exit "$missing"
 
       - name: Configure Apple notarization
-        if: matrix.name == 'macos'
+        if: matrix.name == 'macos' && steps.apple_signing.outputs.signed == 'true'
         shell: bash
         env:
           APPLE_API_KEY_PRIVATE_KEY: ${{ secrets.APPLE_API_KEY_PRIVATE_KEY }}
@@ -447,7 +473,7 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml
 
       - name: Set up self-signed signing keychain
-        if: matrix.name == 'macos'
+        if: matrix.name == 'macos' && steps.apple_signing.outputs.signed == 'true'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -506,7 +532,7 @@ jobs:
           # only when notarization is actually configured.
         with:
           tauriScript: npm run tauri
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.apple_signing.outputs.extra_args }}
           tagName: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.tag || '' }}
           releaseName: ${{ needs.prepare.outputs.channel == 'stable' && format('KVMFlow {0}', needs.prepare.outputs.tag) || '' }}
           releaseBody: ${{ needs.prepare.outputs.release_notes }}
@@ -529,12 +555,14 @@ jobs:
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_SIGNED: ${{ steps.apple_signing.outputs.signed }}
         run: |
           set -euo pipefail
 
           app_path="$(find src-tauri/target -path '*/release/bundle/macos/*.app' -type d | head -n 1)"
           dmg_path="$(find src-tauri/target -path '*/release/bundle/dmg/*.dmg' -type f | head -n 1)"
-          tar_path="$(find src-tauri/target -path '*/release/bundle/macos/*.app.tar.gz' -type f | head -n 1)"
+          tar_path="$(find src-tauri/target -path '*/release/bundle/macos/*.app.tar.gz' -type f | head -n 1 || true)"
 
           if [ -z "$app_path" ]; then
             echo "::error::No macOS .app bundle was produced."
@@ -546,9 +574,16 @@ jobs:
             exit 1
           fi
 
-          if [ -z "$tar_path" ] || [ ! -f "$tar_path.sig" ]; then
-            echo "::error::No signed macOS updater .app.tar.gz artifact was produced."
-            exit 1
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            if [ -z "$tar_path" ] || [ ! -f "$tar_path.sig" ]; then
+              echo "::error::No signed macOS updater .app.tar.gz artifact was produced."
+              exit 1
+            fi
+          fi
+
+          if [ "${APPLE_SIGNED:-false}" != "true" ]; then
+            echo "Unsigned macOS build: skipping codesign and spctl checks."
+            exit 0
           fi
 
           # The signature itself must always be valid.
@@ -619,19 +654,29 @@ jobs:
           merge-multiple: true
 
       - name: Generate latest.json
+        id: manifest
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
-        run: node scripts/assemble-updater-manifest.mjs
+        run: |
+          set -euo pipefail
+          if ! find dl -maxdepth 1 -name '*.app.tar.gz.sig' -type f | grep -q .; then
+            echo "has_updater_manifest=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No signed updater artifacts found; skipping latest.json generation."
+            exit 0
+          fi
+          echo "has_updater_manifest=true" >> "$GITHUB_OUTPUT"
+          node scripts/assemble-updater-manifest.mjs
 
       - name: Upload updater assets and manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
+          HAS_UPDATER_MANIFEST: ${{ steps.manifest.outputs.has_updater_manifest }}
         run: |
           set -euo pipefail
           if [[ "$CHANNEL" == "beta" ]]; then
@@ -643,8 +688,10 @@ jobs:
             # Each package URL contains its version. Keep the previous manifest
             # available until every new platform asset has finished uploading.
             gh release upload beta dl/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release upload beta latest.json --clobber --repo "$GITHUB_REPOSITORY"
-          else
+            if [[ "$HAS_UPDATER_MANIFEST" == "true" ]]; then
+              gh release upload beta latest.json --clobber --repo "$GITHUB_REPOSITORY"
+            fi
+          elif [[ "$HAS_UPDATER_MANIFEST" == "true" ]]; then
             if [[ -f dl/kvmflow-windows-x64-setup.exe ]]; then
               gh release upload "$TAG" dl/kvmflow-windows-x64-setup.exe \
                 dl/kvmflow-windows-x64-setup.exe.sig --clobber --repo "$GITHUB_REPOSITORY"

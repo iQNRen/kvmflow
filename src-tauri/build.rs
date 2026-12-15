@@ -1,4 +1,19 @@
+fn configure_windows_test_manifest() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // `muda` uses `TaskDialogIndirect`, which requires ComCtl32 v6.
+        // `tauri_build` embeds that manifest only for bin targets, not `--tests`.
+        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+        );
+    }
+}
+
 fn main() {
+    configure_windows_test_manifest();
     ensure_windows_input_helper_sidecar_placeholder();
     compile_macos_virtual_display();
     tauri_build::build()
