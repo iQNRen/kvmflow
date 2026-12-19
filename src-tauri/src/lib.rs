@@ -11196,7 +11196,7 @@ fn probe_for_peer(local_peer: &LanPeer, host: &str, base_port: u16) -> Result<La
     // off the base port onto a neighbour, so probe the whole discovery span.
     let ports = match explicit_port {
         Some(port) => vec![port],
-        None => discovery_target_ports(base_port),
+        None => interop_discovery_ports(base_port),
     };
     for port in &ports {
         let target = format!("{host}:{port}");
@@ -11321,7 +11321,7 @@ fn pairing_probe_targets(host: &str, base_port: u16) -> (String, Vec<u16>) {
     let (host, explicit_port) = split_host_port(host.trim());
     let ports = match explicit_port {
         Some(port) => vec![port],
-        None => discovery_target_ports(base_port),
+        None => interop_discovery_ports(base_port),
     };
     (host, ports)
 }
@@ -11869,7 +11869,7 @@ pub(crate) fn broadcast_addrs(base_port: u16) -> Vec<String> {
 
 fn broadcast_addrs_for_ips(base_port: u16, local_ips: &[Ipv4Addr]) -> Vec<String> {
     let mut addresses = Vec::new();
-    for port in discovery_target_ports(base_port) {
+    for port in interop_discovery_ports(base_port) {
         addresses.push(format!("255.255.255.255:{port}"));
         addresses.push(format!("{DISCOVERY_MULTICAST_V4}:{port}"));
         for ip in local_ips {
@@ -11890,7 +11890,7 @@ fn broadcast_addrs_for_ips(base_port: u16, local_ips: &[Ipv4Addr]) -> Vec<String
 /// worked. Keep paired/configured machines warm with a small directed announce
 /// fan-out.
 fn known_peer_discovery_targets(layout: &LayoutState, base_port: u16) -> Vec<String> {
-    let base_ports = discovery_target_ports(base_port);
+    let base_ports = interop_discovery_ports(base_port);
     let mut targets = Vec::new();
 
     for device in layout
@@ -11913,7 +11913,7 @@ fn known_peer_discovery_targets(layout: &LayoutState, base_port: u16) -> Vec<Str
 }
 
 fn known_peer_ports(base_port: u16, stored_port: u16) -> Vec<u16> {
-    let mut ports = discovery_target_ports(base_port);
+    let mut ports = interop_discovery_ports(base_port);
     let stored_port = normalize_transport_port(stored_port);
     if !ports.contains(&stored_port) {
         ports.push(stored_port);
@@ -11969,6 +11969,21 @@ fn discovery_target_ports(base: u16) -> Vec<u16> {
     ports
 }
 
+/// Discovery ports aimed at peers: the caller's configured base span plus the
+/// canonical MyKVM/KVMFlow port span (47833..47840) when running on a custom
+/// local port such as 47843, so custom-port peers still discover default peers.
+fn interop_discovery_ports(base: u16) -> Vec<u16> {
+    let mut ports = discovery_target_ports(base);
+    if normalize_transport_port(base) != DISCOVERY_PORT {
+        for port in discovery_target_ports(DISCOVERY_PORT) {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
 /// The base discovery port peers rendezvous on: the canonical port in auto mode,
 /// or the user's configured port when pinned. Discovery traffic fans out from
 /// here across `DISCOVERY_PORT_SPAN`, independent of whichever port we actually
@@ -11989,7 +12004,7 @@ pub(crate) fn unicast_sweep_targets(port: u16) -> Vec<String> {
 }
 
 fn unicast_sweep_targets_for_ips(port: u16, local_ips: &[Ipv4Addr]) -> Vec<String> {
-    let ports = discovery_target_ports(port);
+    let ports = interop_discovery_ports(port);
     let mut targets = Vec::new();
 
     for ip in local_ips {
@@ -14518,6 +14533,19 @@ mod tests {
         let addrs = broadcast_addrs_for_ips(DISCOVERY_PORT, &[Ipv4Addr::new(192, 168, 1, 10)]);
         assert!(addrs.contains(&format!("{DISCOVERY_MULTICAST_V4}:{DISCOVERY_PORT}")));
         assert!(addrs.contains(&format!("{DISCOVERY_MULTICAST_V4}:{}", DISCOVERY_PORT + 1)));
+    }
+
+    #[test]
+    fn custom_port_discovery_also_probes_default_mykvm_ports() {
+        let ports = interop_discovery_ports(47843);
+        assert!(ports.contains(&47843));
+        assert!(ports.contains(&DISCOVERY_PORT));
+        let addrs = broadcast_addrs_for_ips(47843, &[Ipv4Addr::new(192, 168, 8, 138)]);
+        assert!(addrs.contains(&format!("255.255.255.255:{DISCOVERY_PORT}")));
+        assert!(addrs.contains(&"255.255.255.255:47843".to_string()));
+        let sweep = unicast_sweep_targets_for_ips(47843, &[Ipv4Addr::new(192, 168, 8, 138)]);
+        assert!(sweep.contains(&format!("192.168.8.1:{DISCOVERY_PORT}")));
+        assert!(sweep.contains(&"192.168.8.1:47843".to_string()));
     }
 
     #[test]
