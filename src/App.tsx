@@ -2426,10 +2426,24 @@ function App() {
       setManualDeviceName("");
       setManualDeviceHost("");
     } catch (error: unknown) {
+      if (layout?.machineRole === "server") {
+        try {
+          const challengePeer = await requestLanPairing(host);
+          setServerPairing({
+            peer: challengePeer,
+            host,
+            manual: true,
+            alias: manualDeviceName.trim(),
+          });
+          setServerPairingCode("");
+          setServerPairingError(null);
+          return;
+        } catch {
+          // Keep the original discovery error if the host is not reachable for pairing either.
+        }
+      }
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : `${host}: ${ui.errors.probeFailed}`,
+        formatUnknownError(error, `${host}: ${ui.errors.probeFailed}`),
       );
     } finally {
       setIsAddingDevice(false);

@@ -14,8 +14,15 @@ if [ ! -d "$APP_SOURCE" ]; then
   exit 1
 fi
 
+LAUNCH_AGENT="$HOME/Library/LaunchAgents/KVMFlow.plist"
+if [ -f "$LAUNCH_AGENT" ] && grep -q 'src-tauri/target/' "$LAUNCH_AGENT"; then
+  launchctl bootout "gui/$(id -u)" "$LAUNCH_AGENT" 2>/dev/null || launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $APP_DEST/Contents/MacOS/kvmflow" "$LAUNCH_AGENT" 2>/dev/null || true
+fi
+
 osascript -e 'tell application id "io.github.iqnren.kvmflow" to quit' 2>/dev/null || true
 sleep 2
+pkill -x kvmflow 2>/dev/null || true
 pkill -f '/KVMFlow\.app/Contents/MacOS/kvmflow' 2>/dev/null || true
 sleep 1
 
@@ -37,6 +44,7 @@ if command -v netstat >/dev/null 2>&1; then
   if ! netstat -anv -p udp 2>/dev/null | grep -q 'kvmflow:'; then
     osascript -e 'tell application id "io.github.iqnren.kvmflow" to quit' 2>/dev/null || true
     sleep 2
+    pkill -x kvmflow 2>/dev/null || true
     pkill -f '/KVMFlow\.app/Contents/MacOS/kvmflow' 2>/dev/null || true
     sleep 1
     open "$APP_DEST"

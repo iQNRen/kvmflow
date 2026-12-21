@@ -11970,10 +11970,15 @@ fn discovery_target_ports(base: u16) -> Vec<u16> {
 }
 
 /// Discovery ports aimed at peers: the caller's configured base span plus the
-/// canonical MyKVM/KVMFlow port span (47833..47840) when running on a custom
-/// local port such as 47843, so custom-port peers still discover default peers.
+/// canonical MyKVM/KVMFlow port span (47832..47840, covering legacy 47832 peers
+/// as well as default 47833..47840) so custom-port and MyKVM peers still discover
+/// one another.
 fn interop_discovery_ports(base: u16) -> Vec<u16> {
     let mut ports = discovery_target_ports(base);
+    let legacy_port = DISCOVERY_PORT.saturating_sub(1);
+    if legacy_port >= TRANSPORT_PORT_MIN && !ports.contains(&legacy_port) {
+        ports.push(legacy_port);
+    }
     if normalize_transport_port(base) != DISCOVERY_PORT {
         for port in discovery_target_ports(DISCOVERY_PORT) {
             if !ports.contains(&port) {
@@ -14539,8 +14544,10 @@ mod tests {
     fn custom_port_discovery_also_probes_default_mykvm_ports() {
         let ports = interop_discovery_ports(47843);
         assert!(ports.contains(&47843));
+        assert!(ports.contains(&(DISCOVERY_PORT - 1)));
         assert!(ports.contains(&DISCOVERY_PORT));
         let addrs = broadcast_addrs_for_ips(47843, &[Ipv4Addr::new(192, 168, 8, 138)]);
+        assert!(addrs.contains(&format!("255.255.255.255:{}", DISCOVERY_PORT - 1)));
         assert!(addrs.contains(&format!("255.255.255.255:{DISCOVERY_PORT}")));
         assert!(addrs.contains(&"255.255.255.255:47843".to_string()));
         let sweep = unicast_sweep_targets_for_ips(47843, &[Ipv4Addr::new(192, 168, 8, 138)]);
