@@ -154,7 +154,7 @@ pub(crate) fn scan(
     let mut present = HashMap::with_capacity(tracked.len());
     for entry in entries.flatten() {
         let path = entry.path();
-        if !wanted_name(&path) || handled.contains(&path) {
+        if !wanted_name(&path) {
             continue;
         }
         let Ok(metadata) = entry.metadata() else { continue };
@@ -162,6 +162,13 @@ pub(crate) fn scan(
             continue;
         }
         let size = metadata.len();
+        if handled.contains(&path) {
+            // Keep handled files in `tracked` so `watch` retains them in
+            // `handled` until deleted, instead of forgetting and re-offering
+            // every settled download on the next scan.
+            present.insert(path, Tracked::Preexisting(size));
+            continue;
+        }
         match tracked.get(&path).copied() {
             Some(Tracked::Preexisting(before)) if before == size => {
                 present.insert(path, Tracked::Preexisting(size));
@@ -422,9 +429,20 @@ mod tests {
         let file = dir.path().join("done.txt");
         fs::write(&file, "x").unwrap();
         scan(dir.path(), &mut tracked, &HashSet::new());
-        let handled = HashSet::from([file]);
+        let mut handled = HashSet::from([file.clone()]);
         let again = scan(dir.path(), &mut tracked, &handled);
         assert!(again.started.is_empty() && again.settled.is_empty());
+        // Handled files stay tracked while present on disk so retain keeps them.
+        handled.retain(|path| tracked.contains_key(path));
+        assert!(handled.contains(&file));
+        let third = scan(dir.path(), &mut tracked, &handled);
+        assert!(third.started.is_empty() && third.settled.is_empty());
+
+        fs::remove_file(&file).unwrap();
+        let after_delete = scan(dir.path(), &mut tracked, &handled);
+        assert!(after_delete.started.is_empty() && after_delete.settled.is_empty());
+        handled.retain(|path| tracked.contains_key(path));
+        assert!(!handled.contains(&file));
     }
 
     #[test]
