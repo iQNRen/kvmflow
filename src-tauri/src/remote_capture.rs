@@ -550,7 +550,8 @@ mod platform {
     use std::hash::{Hash, Hasher};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
         EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
