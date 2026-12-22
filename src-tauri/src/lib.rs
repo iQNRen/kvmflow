@@ -51,6 +51,9 @@ mod windows_service_install;
 #[cfg(target_os = "macos")]
 mod macos_cursor;
 mod secondary_display;
+mod remote_capture;
+mod remote_desktop;
+mod webrtc_remote;
 mod quic_transport;
 pub mod shared_input;
 #[cfg(target_os = "windows")]
@@ -384,6 +387,44 @@ struct LayoutState {
     edge_corner_deadzone_px: u32,
     #[serde(default)]
     auto_pause_fullscreen: bool,
+    #[serde(default)]
+    remote_access: RemoteAccessConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteAccessConfig {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_remote_device_id")]
+    device_id: String,
+    #[serde(default = "default_remote_access_password")]
+    access_password: String,
+    #[serde(default)]
+    signaling_url: String,
+    #[serde(default = "default_stun_servers")]
+    stun_servers: Vec<String>,
+    #[serde(default)]
+    turn_url: String,
+    #[serde(default)]
+    turn_username: String,
+    #[serde(default)]
+    turn_password: String,
+}
+
+impl Default for RemoteAccessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            device_id: default_remote_device_id(),
+            access_password: default_remote_access_password(),
+            signaling_url: String::new(),
+            stun_servers: default_stun_servers(),
+            turn_url: String::new(),
+            turn_username: String::new(),
+            turn_password: String::new(),
+        }
+    }
 }
 
 /// Cross-platform modifier remapping. Each field names the *logical* modifier
@@ -1155,17 +1196,43 @@ impl AppRuntime {
                 })
             });
 
+        let layout_for_remote_stream = Arc::clone(&self.layout);
+        let on_remote_stream: quic_transport::RawStreamHandler =
+            Arc::new(move |send, recv, _source| {
+                let layout = {
+                    let Ok(layout) = layout_for_remote_stream.lock() else {
+                        return Box::pin(async {});
+                    };
+                    layout.clone()
+                };
+                Box::pin(async move {
+                    let current_peer = local_peer_from_layout(&layout);
+                    remote_desktop::handle_incoming_quic_remote_stream(
+                        send,
+                        recv,
+                        layout.cluster_id,
+                        layout.pair_secret,
+                        layout.remote_access.access_password,
+                        layout.remote_access.enabled,
+                        current_peer.name,
+                        current_peer.platform,
+                    )
+                    .await;
+                })
+            });
+
         let identity_dir = self
             .config_path
             .parent()
             .map(|parent| parent.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let transport = quic_transport::start_with_raw_stream(
+        let transport = quic_transport::start_with_handlers(
             preferred_port,
             identity_dir,
             on_datagram,
             on_stream,
             on_raw_stream,
+            on_remote_stream,
         )?;
         let mut stored = self
             .quic_transport
@@ -3026,6 +3093,238 @@ fn request_screen_capture_permission() -> bool {
     secondary_display::screen_capture_permission_granted(true)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingWebRtcAnswerDto {
+    answer_code: String,
+    viewer: remote_desktop::RemoteViewerSessionInfo,
+}
+
+fn webrtc_settings_from_layout(layout: &LayoutState) -> webrtc_remote::WebRtcIceSettings {
+    let stun_servers = if layout.remote_access.stun_servers.is_empty() {
+        default_stun_servers()
+    } else {
+        layout.remote_access.stun_servers.clone()
+    };
+    webrtc_remote::WebRtcIceSettings {
+        stun_servers,
+        turn_url: layout.remote_access.turn_url.clone(),
+        turn_username: layout.remote_access.turn_username.clone(),
+        turn_password: layout.remote_access.turn_password.clone(),
+        signaling_url: layout.remote_access.signaling_url.clone(),
+        device_id: layout.remote_access.device_id.clone(),
+        access_password: layout.remote_access.access_password.clone(),
+    }
+}
+
+#[tauri::command]
+fn list_remote_displays() -> Vec<remote_capture::CapturableDisplay> {
+    remote_capture::list_capturable_displays()
+}
+
+#[tauri::command]
+fn read_remote_desktop_viewer() -> Option<remote_desktop::RemoteViewerSessionInfo> {
+    remote_desktop::active_viewer_status()
+}
+
+#[tauri::command]
+fn stop_remote_desktop_viewer() {
+    remote_desktop::stop_active_viewer();
+}
+
+#[tauri::command(async)]
+fn start_quic_remote_desktop(
+    device_id: Option<String>,
+    direct_host: Option<String>,
+    access_password: Option<String>,
+    display_id: Option<u32>,
+    fps: Option<u32>,
+    prefer_h264: Option<bool>,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<remote_desktop::RemoteViewerSessionInfo, String> {
+    state.start_discovery()?;
+    let layout = state.layout_snapshot();
+    let mut local_peer = local_peer_from_layout(&layout);
+    let transport = state
+        .quic_transport_handle()
+        .ok_or_else(|| "QUIC 传输未就绪，请稍候再试。".to_string())?;
+    apply_transport_to_peer(&mut local_peer, &transport);
+
+    let (peer_endpoint, peer_name) = if let Some(raw_host) = direct_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        let (host_only, _) = split_host_port(raw_host);
+        if let Some(saved) = layout.devices.iter().find(|d| {
+            d.role != "local"
+                && !d.transport_public_key.trim().is_empty()
+                && (same_host(&d.host, &host_only) || same_host(&d.host, raw_host))
+        }) {
+            let addr_host = ipv4_from_host_value(&saved.host)
+                .map(|ip| ip.to_string())
+                .unwrap_or(host_only);
+            let quic_port = normalize_quic_port(saved.transport_port, saved.quic_port);
+            (
+                transport.peer(
+                    format!("{addr_host}:{quic_port}"),
+                    saved.transport_public_key.clone(),
+                    saved.protocol_version,
+                ),
+                saved.name.clone(),
+            )
+        } else {
+            let probed = probe_for_peer(&local_peer, raw_host, discovery_base_port(&layout))?;
+            if probed.transport_public_key.trim().is_empty() || probed.quic_port == 0 {
+                return Err("对端尚未开启 QUIC 加密端口，请确认对方版本后再试。".into());
+            }
+            (
+                transport.peer(
+                    format!("{}:{}", probed.ip, probed.quic_port),
+                    probed.transport_public_key,
+                    probed.protocol_version,
+                ),
+                probed.name,
+            )
+        }
+    } else if let Some(id) = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let target = layout
+            .devices
+            .iter()
+            .find(|d| d.id == id && d.role != "local")
+            .ok_or_else(|| "未找到目标设备，请先在「设备」页完成配对或输入 Direct IP。".to_string())?;
+        if target.transport_public_key.trim().is_empty() {
+            return Err("目标设备尚未交换加密公钥，请先完成配对。".into());
+        }
+        let target_ip = ipv4_from_host_value(&target.host)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| target.host.clone());
+        let quic_port = normalize_quic_port(target.transport_port, target.quic_port);
+        (
+            transport.peer(
+                format!("{target_ip}:{quic_port}"),
+                target.transport_public_key.clone(),
+                target.protocol_version,
+            ),
+            target.name.clone(),
+        )
+    } else {
+        return Err("请选择目标设备或填写 Direct IP 地址。".into());
+    };
+
+    let request = remote_desktop::RemoteOpenRequest {
+        cluster_id: layout.cluster_id.clone(),
+        pair_secret: layout.pair_secret.clone(),
+        access_password: access_password.unwrap_or_default(),
+        requester_name: local_peer.name,
+        display_id: display_id.unwrap_or(0),
+        max_width: 1920,
+        fps: fps.unwrap_or(30).clamp(10, 60),
+        jpeg_quality: 0.72,
+        prefer_h264: prefer_h264.unwrap_or(false),
+    };
+
+    remote_desktop::start_quic_remote_session(transport, peer_endpoint, peer_name, request)
+}
+
+#[tauri::command]
+fn read_webrtc_remote_status(
+    state: tauri::State<'_, AppRuntime>,
+) -> webrtc_remote::WebRtcHostStatus {
+    let layout = state.layout_snapshot();
+    let ip = local_peer_from_layout(&layout).ip;
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::status(&ip, &settings)
+}
+
+#[tauri::command(async)]
+fn start_webrtc_browser_host(
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<webrtc_remote::WebRtcHostStatus, String> {
+    let layout = state.layout_snapshot();
+    let ip = local_peer_from_layout(&layout).ip;
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::start_browser_host(&ip, settings)
+}
+
+#[tauri::command]
+fn stop_webrtc_browser_host(
+    state: tauri::State<'_, AppRuntime>,
+) -> webrtc_remote::WebRtcHostStatus {
+    webrtc_remote::stop_browser_host();
+    let layout = state.layout_snapshot();
+    let ip = local_peer_from_layout(&layout).ip;
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::status(&ip, &settings)
+}
+
+#[tauri::command(async)]
+fn create_webrtc_offer_code(state: tauri::State<'_, AppRuntime>) -> Result<String, String> {
+    let layout = state.layout_snapshot();
+    let peer = local_peer_from_layout(&layout);
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::create_p2p_offer_code(settings, peer.name, peer.platform)
+}
+
+#[tauri::command(async)]
+fn accept_webrtc_offer_code(
+    offer_code: String,
+    access_password: String,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<PendingWebRtcAnswerDto, String> {
+    let layout = state.layout_snapshot();
+    let peer = local_peer_from_layout(&layout);
+    let settings = webrtc_settings_from_layout(&layout);
+    let pending = webrtc_remote::accept_p2p_offer_code(
+        &offer_code,
+        access_password,
+        settings,
+        peer.name,
+    )?;
+    Ok(PendingWebRtcAnswerDto {
+        answer_code: pending.answer_code,
+        viewer: pending.viewer,
+    })
+}
+
+#[tauri::command(async)]
+fn complete_webrtc_answer_code(answer_code: String) -> Result<(), String> {
+    webrtc_remote::complete_p2p_answer_code(&answer_code)
+}
+
+#[tauri::command(async)]
+fn connect_webrtc_signaling(
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<webrtc_remote::WebRtcHostStatus, String> {
+    let layout = state.layout_snapshot();
+    let peer = local_peer_from_layout(&layout);
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::connect_signaling(&peer.ip, settings, peer.name, peer.platform)
+}
+
+#[tauri::command]
+fn disconnect_webrtc_signaling(
+    state: tauri::State<'_, AppRuntime>,
+) -> webrtc_remote::WebRtcHostStatus {
+    webrtc_remote::disconnect_signaling();
+    let layout = state.layout_snapshot();
+    let peer = local_peer_from_layout(&layout).ip;
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::status(&peer, &settings)
+}
+
+#[tauri::command(async)]
+fn connect_webrtc_by_id(
+    device_id: String,
+    password: String,
+    state: tauri::State<'_, AppRuntime>,
+) -> Result<remote_desktop::RemoteViewerSessionInfo, String> {
+    let layout = state.layout_snapshot();
+    let peer = local_peer_from_layout(&layout);
+    let settings = webrtc_settings_from_layout(&layout);
+    webrtc_remote::connect_via_signaling_id(device_id, password, settings, peer.name)
+}
+
 #[tauri::command]
 fn open_secondary_display_viewer(
     app: AppHandle,
@@ -4616,6 +4915,19 @@ pub fn run() {
             stop_secondary_display,
             request_screen_capture_permission,
             open_secondary_display_viewer,
+            list_remote_displays,
+            read_remote_desktop_viewer,
+            stop_remote_desktop_viewer,
+            start_quic_remote_desktop,
+            read_webrtc_remote_status,
+            start_webrtc_browser_host,
+            stop_webrtc_browser_host,
+            create_webrtc_offer_code,
+            accept_webrtc_offer_code,
+            complete_webrtc_answer_code,
+            connect_webrtc_signaling,
+            disconnect_webrtc_signaling,
+            connect_webrtc_by_id,
             send_files_to_device,
             fetch_client_log,
             request_client_update,
@@ -6244,6 +6556,7 @@ fn detect_local_layout(app: &AppHandle) -> LayoutState {
         prevent_sleep: false,
         edge_corner_deadzone_px: default_corner_deadzone_px(),
         auto_pause_fullscreen: false,
+        remote_access: Default::default(),
         devices: vec![Device {
             pointer_speed: 1.0,
             scroll_speed: 1.0,
@@ -6307,6 +6620,7 @@ fn detect_fallback_layout() -> LayoutState {
         prevent_sleep: false,
         edge_corner_deadzone_px: default_corner_deadzone_px(),
         auto_pause_fullscreen: false,
+        remote_access: Default::default(),
     }
 }
 
@@ -6632,6 +6946,7 @@ fn normalize_saved_layout(saved_layout: LayoutState, detected_layout: LayoutStat
         prevent_sleep: saved_layout.prevent_sleep,
         edge_corner_deadzone_px: normalize_corner_deadzone_px(saved_layout.edge_corner_deadzone_px),
         auto_pause_fullscreen: saved_layout.auto_pause_fullscreen,
+        remote_access: normalize_remote_access(saved_layout.remote_access),
     }
 }
 
@@ -6933,6 +7248,59 @@ fn default_theme_mode() -> String {
 
 fn default_theme_preset() -> String {
     "ocean".into()
+}
+
+fn default_remote_device_id() -> String {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0_u8; 4];
+    let _ = ring::rand::SystemRandom::new().fill(&mut bytes);
+    let num = 100_000_000 + (u32::from_be_bytes(bytes) % 899_999_999);
+    num.to_string()
+}
+
+fn default_remote_access_password() -> String {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0_u8; 4];
+    let _ = ring::rand::SystemRandom::new().fill(&mut bytes);
+    let code = 100_000 + (u32::from_be_bytes(bytes) % 899_999);
+    code.to_string()
+}
+
+fn default_stun_servers() -> Vec<String> {
+    vec![
+        "stun:stun.l.google.com:19302".into(),
+        "stun:stun.cloudflare.com:3478".into(),
+        "stun:stun.miwifi.com:3478".into(),
+    ]
+}
+
+fn normalize_remote_access(mut cfg: RemoteAccessConfig) -> RemoteAccessConfig {
+    let digits: String = cfg.device_id.chars().filter(|c| c.is_ascii_digit()).collect();
+    cfg.device_id = if digits.len() >= 6 {
+        digits.chars().take(12).collect()
+    } else {
+        default_remote_device_id()
+    };
+    if cfg.access_password.trim().is_empty() {
+        cfg.access_password = default_remote_access_password();
+    } else {
+        cfg.access_password = cfg.access_password.trim().chars().take(32).collect();
+    }
+    cfg.signaling_url = cfg.signaling_url.trim().to_string();
+    cfg.turn_url = cfg.turn_url.trim().to_string();
+    cfg.turn_username = cfg.turn_username.trim().to_string();
+    let stuns: Vec<String> = cfg
+        .stun_servers
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    cfg.stun_servers = if stuns.is_empty() {
+        default_stun_servers()
+    } else {
+        stuns
+    };
+    cfg
 }
 
 fn default_performance_monitor() -> bool {
@@ -12480,6 +12848,7 @@ mod tests {
             prevent_sleep: false,
             edge_corner_deadzone_px: 0,
             auto_pause_fullscreen: false,
+            remote_access: Default::default(),
         }
     }
 

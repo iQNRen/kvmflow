@@ -12,7 +12,14 @@ import type {
   SecondaryDisplayOptions,
   SecondaryDisplayStatus,
 } from './runtime'
-import type { LayoutState, UpdateChannel } from './types'
+import type {
+  CapturableDisplay,
+  LayoutState,
+  PendingWebRtcAnswer,
+  RemoteViewerSessionInfo,
+  UpdateChannel,
+  WebRtcHostStatus,
+} from './types'
 
 export interface AppUpdateInfo {
   version: string
@@ -664,4 +671,119 @@ export async function installAppUpdate(channel: UpdateChannel): Promise<boolean>
   }
   await relaunch()
   return true
+}
+
+export async function listRemoteDisplays(): Promise<CapturableDisplay[]> {
+  if (!isTauri()) return []
+  return invoke<CapturableDisplay[]>('list_remote_displays')
+}
+
+export async function readRemoteDesktopViewer(): Promise<RemoteViewerSessionInfo | null> {
+  if (!isTauri()) return null
+  return invoke<RemoteViewerSessionInfo | null>('read_remote_desktop_viewer')
+}
+
+export async function stopRemoteDesktopViewer(): Promise<void> {
+  if (!isTauri()) return
+  await invoke('stop_remote_desktop_viewer')
+}
+
+export async function startQuicRemoteDesktop(params: {
+  deviceId?: string
+  directHost?: string
+  accessPassword?: string
+  displayId?: number
+  fps?: number
+  preferH264?: boolean
+}): Promise<RemoteViewerSessionInfo> {
+  if (!isTauri()) {
+    throw new Error('Remote desktop is only available in the Tauri desktop runtime.')
+  }
+  return invoke<RemoteViewerSessionInfo>('start_quic_remote_desktop', params)
+}
+
+export async function readWebRtcRemoteStatus(): Promise<WebRtcHostStatus> {
+  if (!isTauri()) {
+    return {
+      hosting: false,
+      deviceId: '482910374',
+      port: 0,
+      browserUrls: [],
+      activeViewers: 0,
+      codec: 'h264',
+      pendingOfferReady: false,
+      signalingState: 'idle',
+      signalingDetail: 'Browser preview mode',
+      error: null,
+    }
+  }
+  return invoke<WebRtcHostStatus>('read_webrtc_remote_status')
+}
+
+export async function startWebRtcBrowserHost(): Promise<WebRtcHostStatus> {
+  if (!isTauri()) {
+    throw new Error('WebRTC host requires desktop runtime.')
+  }
+  return invoke<WebRtcHostStatus>('start_webrtc_browser_host')
+}
+
+export async function stopWebRtcBrowserHost(): Promise<WebRtcHostStatus> {
+  if (!isTauri()) {
+    return readWebRtcRemoteStatus()
+  }
+  return invoke<WebRtcHostStatus>('stop_webrtc_browser_host')
+}
+
+export async function createWebRtcOfferCode(): Promise<string> {
+  if (!isTauri()) {
+    throw new Error('WebRTC P2P offer requires desktop runtime.')
+  }
+  return invoke<string>('create_webrtc_offer_code')
+}
+
+export async function acceptWebRtcOfferCode(
+  offerCode: string,
+  accessPassword: string,
+): Promise<PendingWebRtcAnswer> {
+  if (!isTauri()) {
+    throw new Error('WebRTC P2P answer requires desktop runtime.')
+  }
+  return invoke<PendingWebRtcAnswer>('accept_webrtc_offer_code', {
+    offerCode,
+    accessPassword,
+  })
+}
+
+export async function completeWebRtcAnswerCode(answerCode: string): Promise<void> {
+  if (!isTauri()) {
+    throw new Error('WebRTC P2P completion requires desktop runtime.')
+  }
+  await invoke('complete_webrtc_answer_code', { answerCode })
+}
+
+export async function connectWebRtcSignaling(): Promise<WebRtcHostStatus> {
+  if (!isTauri()) {
+    return readWebRtcRemoteStatus()
+  }
+  return invoke<WebRtcHostStatus>('connect_webrtc_signaling')
+}
+
+export async function disconnectWebRtcSignaling(): Promise<WebRtcHostStatus> {
+  if (!isTauri()) {
+    return readWebRtcRemoteStatus()
+  }
+  return invoke<WebRtcHostStatus>('disconnect_webrtc_signaling')
+}
+
+export async function connectWebRtcById(
+  deviceId: string,
+  password: string,
+): Promise<RemoteViewerSessionInfo> {
+  if (!isTauri()) {
+    throw new Error('WebRTC signaling connection requires desktop runtime.')
+  }
+  return invoke<RemoteViewerSessionInfo>('connect_webrtc_by_id', {
+    deviceId,
+    password,
+  })
 }

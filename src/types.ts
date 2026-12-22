@@ -115,6 +115,56 @@ export interface LayoutState {
   preventSleep?: boolean
   edgeCornerDeadzonePx?: 0 | 20 | 40
   autoPauseFullscreen?: boolean
+  remoteAccess?: RemoteAccessConfig
+}
+
+export interface RemoteAccessConfig {
+  enabled: boolean
+  deviceId: string
+  accessPassword: string
+  signalingUrl: string
+  stunServers: string[]
+  turnUrl: string
+  turnUsername: string
+  turnPassword: string
+}
+
+export interface CapturableDisplay {
+  id: number
+  name: string
+  x: number
+  y: number
+  width: number
+  height: number
+  isPrimary: boolean
+}
+
+export interface RemoteViewerSessionInfo {
+  sessionId: string
+  engine: 'quic' | 'webrtc' | string
+  peerName: string
+  wsUrl: string
+  state: string
+  detail: string
+  codec: string
+}
+
+export interface WebRtcHostStatus {
+  hosting: boolean
+  deviceId: string
+  port: number
+  browserUrls: string[]
+  activeViewers: number
+  codec: string
+  pendingOfferReady: boolean
+  signalingState: string
+  signalingDetail: string
+  error?: string | null
+}
+
+export interface PendingWebRtcAnswer {
+  answerCode: string
+  viewer: RemoteViewerSessionInfo
 }
 
 export type AirdropRelayMode = 'auto' | 'always' | 'never'

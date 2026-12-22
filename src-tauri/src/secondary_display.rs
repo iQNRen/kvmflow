@@ -458,7 +458,7 @@ fn stop_internal() {
     }
 }
 
-fn generate_session_token() -> String {
+pub(crate) fn generate_session_token() -> String {
     let mut bytes = [0_u8; 4];
     let _ = ring::rand::SystemRandom::new();
     use ring::rand::SecureRandom;
@@ -824,7 +824,7 @@ fn web_key_to_mac_keycode(code: &str) -> Option<u16> {
     })
 }
 
-fn extract_query_param(query: &str, name: &str) -> Option<String> {
+pub(crate) fn extract_query_param(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == name {
@@ -835,7 +835,7 @@ fn extract_query_param(query: &str, name: &str) -> Option<String> {
     None
 }
 
-fn compute_ws_accept(sec_key: &str) -> String {
+pub(crate) fn compute_ws_accept(sec_key: &str) -> String {
     const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     let mut input = Vec::with_capacity(sec_key.len() + GUID.len());
     input.extend_from_slice(sec_key.trim().as_bytes());
@@ -844,7 +844,7 @@ fn compute_ws_accept(sec_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
 }
 
-async fn write_ws_frame<W: tokio::io::AsyncWrite + Unpin>(
+pub(crate) async fn write_ws_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     opcode: u8,
     payload: &[u8],
@@ -866,7 +866,7 @@ async fn write_ws_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
+pub(crate) async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut head = [0_u8; 2];

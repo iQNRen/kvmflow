@@ -49,7 +49,15 @@ rcgen = "0.13"
 base64 = "0.22"
 socket2 = "0.6"
 if-addrs = "0.13"
-tokio = { version = "1.52", features = ["rt-multi-thread", "io-util", "sync", "time"] }
+tokio = { version = "1.52", features = ["rt-multi-thread", "io-util", "net", "sync", "time"] }
+webrtc = "0.21"
+rtc = "0.21"
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.30", features = ["__rustls-tls", "webpki-roots"] }
 tauri-plugin-global-shortcut = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -68,4 +76,4 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gd
 # The #[implement] macro expands to `windows_core::` paths, so the crate must be
 # a direct dependency (matches the version `windows` 0.61 already pulls in).
 windows-core = "0.61"
-image = { version = "0.25", default-features = false, features = ["bmp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg"] }

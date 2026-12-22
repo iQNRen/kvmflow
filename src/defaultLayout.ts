@@ -45,6 +45,20 @@ export const defaultLayout: LayoutState = {
   preventSleep: false,
   edgeCornerDeadzonePx: 20,
   autoPauseFullscreen: false,
+  remoteAccess: {
+    enabled: true,
+    deviceId: '482910374',
+    accessPassword: '123456',
+    signalingUrl: '',
+    stunServers: [
+      'stun:stun.l.google.com:19302',
+      'stun:stun.cloudflare.com:3478',
+      'stun:stun.miwifi.com:3478',
+    ],
+    turnUrl: '',
+    turnUsername: '',
+    turnPassword: '',
+  },
   devices: [
     {
       id: 'local-device',

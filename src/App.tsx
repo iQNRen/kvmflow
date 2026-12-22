@@ -17,8 +17,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { Theme } from "@tauri-apps/api/window";
 import "./App.css";
 import {
+  acceptWebRtcOfferCode,
   checkForAppUpdate,
+  completeWebRtcAnswerCode,
   confirmLanPairing,
+  connectWebRtcById,
+  connectWebRtcSignaling,
+  createWebRtcOfferCode,
+  disconnectWebRtcSignaling,
   dismissPairingRequest,
   hideMainWindow,
   installInputService,
@@ -40,6 +46,7 @@ import {
   readPerformanceSample,
   readRuntimeStatus,
   readSecondaryDisplayStatus,
+  readWebRtcRemoteStatus,
   relaunchApp,
   requestLanPairing,
   requestScreenCapturePermission,
@@ -56,11 +63,15 @@ import {
   setCursorLocked,
   setHotkeyRecording,
   scanLanPeers,
+  startQuicRemoteDesktop,
   startRuntime,
   startSecondaryDisplay,
+  startWebRtcBrowserHost,
   startWindowDrag,
+  stopRemoteDesktopViewer,
   stopRuntime,
   stopSecondaryDisplay,
+  stopWebRtcBrowserHost,
   switchToDevice,
   cancelFileTransfer,
   syncWindowChrome,
@@ -70,6 +81,7 @@ import {
   writeClipboardText,
 } from "./desktopApi";
 import type { AppUpdateInfo } from "./desktopApi";
+import { RemoteDesktopViewer } from "./RemoteDesktopViewer";
 import { compareVersions } from "./versions";
 import { APP_VERSION } from "./constants";
 import { defaultLayout } from "./defaultLayout";
@@ -116,12 +128,14 @@ import type {
   ModifierMap,
   ModifierTarget,
   Platform,
+  RemoteViewerSessionInfo,
   Screen,
   ThemeMode,
   ThemePreset,
   TransfersCleanupDays,
   TransportPortMode,
   UpdateChannel,
+  WebRtcHostStatus,
 } from "./types";
 
 const DEFAULT_BOARD_WIDTH = 1040;
@@ -147,6 +161,7 @@ const PLATFORM_LABELS = {
 const WORKSPACE_TABS = [
   { id: "layout" },
   { id: "devices" },
+  { id: "remote" },
   { id: "displays" },
   { id: "transfers" },
   { id: "settings" },
@@ -351,6 +366,20 @@ function App() {
   const [isDisplayBusy, setIsDisplayBusy] = useState(false);
   const [remoteDisplayUrl, setRemoteDisplayUrl] = useState("");
   const [qrCopied, setQrCopied] = useState(false);
+  const [activeViewerSession, setActiveViewerSession] =
+    useState<RemoteViewerSessionInfo | null>(null);
+  const [webrtcStatus, setWebrtcStatus] = useState<WebRtcHostStatus | null>(null);
+  const [remoteDirectHost, setRemoteDirectHost] = useState("");
+  const [remoteDirectPassword, setRemoteDirectPassword] = useState("");
+  const [remoteTargetId, setRemoteTargetId] = useState("");
+  const [remoteTargetPassword, setRemoteTargetPassword] = useState("");
+  const [remoteOfferOutput, setRemoteOfferOutput] = useState("");
+  const [remoteOfferInput, setRemoteOfferInput] = useState("");
+  const [remoteAnswerOutput, setRemoteAnswerOutput] = useState("");
+  const [remoteAnswerInput, setRemoteAnswerInput] = useState("");
+  const [remotePreferH264, setRemotePreferH264] = useState(false);
+  const [isRemoteBusy, setIsRemoteBusy] = useState(false);
+  const [remoteFeedback, setRemoteFeedback] = useState<string | null>(null);
   const [systemTheme, setSystemTheme] = useState<Exclude<ThemeMode, "system">>(
     () => getSystemTheme(),
   );
@@ -2228,6 +2257,171 @@ function App() {
     };
   }, [activeTab]);
 
+  const webrtcQrMatrix = useMemo(() => {
+    const url = webrtcStatus?.browserUrls?.[0];
+    if (!webrtcStatus?.hosting || !url) return null;
+    try {
+      return generateQrMatrix(url);
+    } catch {
+      return null;
+    }
+  }, [webrtcStatus]);
+
+  useEffect(() => {
+    if (activeTab !== "remote") return;
+    let active = true;
+    const syncRemote = () => {
+      readWebRtcRemoteStatus()
+        .then((next) => {
+          if (active) setWebrtcStatus(next);
+        })
+        .catch(() => {});
+    };
+    syncRemote();
+    const timer = window.setInterval(syncRemote, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeTab]);
+
+  async function handleStartQuicRemote(params: { deviceId?: string; directHost?: string }) {
+    if (isRemoteBusy) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      const viewer = await startQuicRemoteDesktop({
+        deviceId: params.deviceId,
+        directHost: params.directHost,
+        accessPassword: remoteDirectPassword,
+        fps: 30,
+        preferH264: remotePreferH264,
+      });
+      setActiveViewerSession(viewer);
+    } catch (error: unknown) {
+      setRemoteFeedback(
+        formatUnknownError(
+          error,
+          language === "cn" ? "启动 QUIC 远程桌面失败。" : "Failed to start QUIC remote desktop.",
+        ),
+      );
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
+  async function handleToggleWebRtcBrowserHost() {
+    if (isRemoteBusy) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      const next = webrtcStatus?.hosting
+        ? await stopWebRtcBrowserHost()
+        : await startWebRtcBrowserHost();
+      setWebrtcStatus(next);
+    } catch (error: unknown) {
+      setRemoteFeedback(
+        formatUnknownError(
+          error,
+          language === "cn" ? "启动 WebRTC 网页端失败。" : "Failed to start WebRTC host.",
+        ),
+      );
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
+  async function handleCreateWebRtcOffer() {
+    if (isRemoteBusy) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      const code = await createWebRtcOfferCode();
+      setRemoteOfferOutput(code);
+      setRemoteFeedback(
+        language === "cn"
+          ? "已生成 P2P 连接码，发给控制端并等待对方回传应答码。"
+          : "Offer code generated. Share it with controller and paste back their answer.",
+      );
+    } catch (error: unknown) {
+      setRemoteFeedback(formatUnknownError(error, "生成 P2P 连接码失败"));
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
+  async function handleAcceptWebRtcOffer() {
+    if (isRemoteBusy || !remoteOfferInput.trim()) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      const res = await acceptWebRtcOfferCode(
+        remoteOfferInput.trim(),
+        remoteTargetPassword,
+      );
+      setRemoteAnswerOutput(res.answerCode);
+      setActiveViewerSession(res.viewer);
+    } catch (error: unknown) {
+      setRemoteFeedback(formatUnknownError(error, "解析 P2P 连接码失败"));
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
+  async function handleCompleteWebRtcAnswer() {
+    if (isRemoteBusy || !remoteAnswerInput.trim()) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      await completeWebRtcAnswerCode(remoteAnswerInput.trim());
+      setRemoteFeedback(
+        language === "cn"
+          ? "已应用应答码，WebRTC P2P 打洞连接中…"
+          : "Answer applied, establishing WebRTC P2P session…",
+      );
+    } catch (error: unknown) {
+      setRemoteFeedback(formatUnknownError(error, "应用 P2P 应答码失败"));
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
+  async function handleToggleWebRtcSignaling() {
+    if (isRemoteBusy) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      const connected =
+        webrtcStatus?.signalingState === "ready" ||
+        webrtcStatus?.signalingState === "connecting";
+      const next = connected
+        ? await disconnectWebRtcSignaling()
+        : await connectWebRtcSignaling();
+      setWebrtcStatus(next);
+    } catch (error: unknown) {
+      setRemoteFeedback(formatUnknownError(error, "连接信令服务失败"));
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
+  async function handleConnectWebRtcById() {
+    if (isRemoteBusy || !remoteTargetId.trim()) return;
+    setIsRemoteBusy(true);
+    setRemoteFeedback(null);
+    try {
+      const viewer = await connectWebRtcById(
+        remoteTargetId.trim(),
+        remoteTargetPassword,
+      );
+      setActiveViewerSession(viewer);
+    } catch (error: unknown) {
+      setRemoteFeedback(formatUnknownError(error, "通过识别码连接失败"));
+    } finally {
+      setIsRemoteBusy(false);
+    }
+  }
+
   useEffect(() => {
     if (activeTab !== "displays") return;
     let active = true;
@@ -3242,15 +3436,19 @@ function App() {
       ? ui.tabs.layout
       : currentTab === "devices"
         ? `${ui.tabs.devices} (${layout.devices.length})`
-        : currentTab === "displays"
+        : currentTab === "remote"
           ? language === "cn"
-            ? "无线副屏"
-            : "Wireless Display"
-          : currentTab === "transfers"
+            ? "远程桌面"
+            : "Remote Desktop"
+          : currentTab === "displays"
             ? language === "cn"
-              ? "文件传输"
-              : "File Transfers"
-            : ui.tabs.settings;
+              ? "无线副屏"
+              : "Wireless Display"
+            : currentTab === "transfers"
+              ? language === "cn"
+                ? "文件传输"
+                : "File Transfers"
+              : ui.tabs.settings;
 
   return (
     <main className={shellClassName}>
@@ -3316,23 +3514,29 @@ function App() {
           <nav className="sidebar-nav" aria-label="KVMFlow sections">
             {visibleTabs.map((tab) => {
               const label =
-                tab.id === "displays"
+                tab.id === "remote"
                   ? language === "cn"
-                    ? "无线副屏"
-                    : "Displays"
-                  : tab.id === "transfers"
+                    ? "远程桌面"
+                    : "Remote"
+                  : tab.id === "displays"
                     ? language === "cn"
-                      ? "文件传输"
-                      : "Transfers"
-                    : ui.tabs[tab.id];
+                      ? "无线副屏"
+                      : "Displays"
+                    : tab.id === "transfers"
+                      ? language === "cn"
+                        ? "文件传输"
+                        : "Transfers"
+                      : ui.tabs[tab.id];
               const badge =
                 tab.id === "devices"
                   ? layout.devices.length
-                  : tab.id === "displays" && secondaryDisplay?.running
-                    ? secondaryDisplay.viewerCount || 1
-                    : tab.id === "transfers" && activeTransfersCount > 0
-                      ? activeTransfersCount
-                      : null;
+                  : tab.id === "remote" && (webrtcStatus?.hosting || activeViewerSession)
+                    ? webrtcStatus?.activeViewers || 1
+                    : tab.id === "displays" && secondaryDisplay?.running
+                      ? secondaryDisplay.viewerCount || 1
+                      : tab.id === "transfers" && activeTransfersCount > 0
+                        ? activeTransfersCount
+                        : null;
               return (
                 <button
                   key={tab.id}
@@ -3345,6 +3549,8 @@ function App() {
                       <SidebarLayoutIcon />
                     ) : tab.id === "devices" ? (
                       <SidebarDevicesIcon />
+                    ) : tab.id === "remote" ? (
+                      <SidebarRemoteDesktopIcon />
                     ) : tab.id === "displays" ? (
                       <SidebarDisplayExtendIcon />
                     ) : tab.id === "transfers" ? (
@@ -4291,6 +4497,468 @@ function App() {
             </section>
           </div>
           )}
+        </section>
+      ) : null}
+
+      {currentTab === "remote" ? (
+        <section className="page-panel" key="remote">
+          <div className="settings-sections transfers-workspace">
+            <section className="settings-section">
+              <div className="settings-section-head">
+                <h3 className="settings-section-title">
+                  {language === "cn"
+                    ? "本机远程识别码与被控共享（UU / CrossDesk 模式）"
+                    : "This Device · Remote Identity & Host"}
+                </h3>
+                <span className="settings-disclosure-pill">
+                  QUIC + WebRTC ({webrtcStatus?.codec?.toUpperCase() || "H264"})
+                </span>
+              </div>
+              <div className="settings-group-card">
+                <div className="settings-group-row">
+                  <div className="settings-row-label">
+                    <strong>{language === "cn" ? "本机 9 位识别码" : "Device ID"}</strong>
+                    <span className="rd-id-badge">
+                      {(layout.remoteAccess?.deviceId ?? "482910374").replace(
+                        /(\d{3})(\d{3})(\d+)/,
+                        "$1 $2 $3",
+                      )}
+                    </span>
+                  </div>
+                  <div className="inline-actions">
+                    <button
+                      type="button"
+                      className="secondary-button compact-button"
+                      onClick={() =>
+                        void writeClipboardText(layout.remoteAccess?.deviceId ?? "")
+                      }
+                    >
+                      {language === "cn" ? "复制 ID" : "Copy ID"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-group-row">
+                  <div className="settings-row-label">
+                    <strong>{language === "cn" ? "访问密码" : "Access Password"}</strong>
+                    <span>
+                      {language === "cn"
+                        ? "用于跨网 WebRTC 鉴权或未经局域网配对的 Direct IP 验证。"
+                        : "Used for cross-network WebRTC or unpaired Direct IP auth."}
+                    </span>
+                  </div>
+                  <div className="inline-actions">
+                    <input
+                      style={{ width: 130 }}
+                      value={layout.remoteAccess?.accessPassword ?? ""}
+                      onChange={(event) => {
+                        const val = event.target.value;
+                        updateLayout((current) => ({
+                          ...current,
+                          remoteAccess: {
+                            ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                            accessPassword: val,
+                          },
+                        }));
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="secondary-button compact-button"
+                      onClick={() => {
+                        const nextPin = String(
+                          100000 + Math.floor(Math.random() * 899999),
+                        );
+                        updateLayout((current) => ({
+                          ...current,
+                          remoteAccess: {
+                            ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                            accessPassword: nextPin,
+                          },
+                        }));
+                      }}
+                    >
+                      {language === "cn" ? "刷新密码" : "Refresh"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-group-row">
+                  <div className="settings-row-label">
+                    <strong>
+                      {language === "cn"
+                        ? "允许远程观看与控制本机"
+                        : "Allow Remote View & Control"}
+                    </strong>
+                    <span>
+                      {language === "cn"
+                        ? "开启后，已配对或通过密码校验的远程桌面会话可查看主屏并控制键鼠。"
+                        : "Authorized remote desktop sessions can view and control this screen."}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={layout.remoteAccess?.enabled ?? true}
+                    className={`switch-control ${layout.remoteAccess?.enabled ?? true ? "on" : ""}`}
+                    onClick={() =>
+                      updateLayout((current) => ({
+                        ...current,
+                        remoteAccess: {
+                          ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                          enabled: !(current.remoteAccess?.enabled ?? true),
+                        },
+                      }))
+                    }
+                  >
+                    <span className="switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="settings-group-row">
+                  <div className="settings-row-label">
+                    <strong>
+                      {language === "cn"
+                        ? "网页 / 手机端 WebRTC H.264 免装直连"
+                        : "WebRTC Browser / Mobile Host"}
+                    </strong>
+                    <span>
+                      {webrtcStatus?.hosting
+                        ? `${webrtcStatus.browserUrls[0] ?? ""} · ${webrtcStatus.activeViewers} ${language === "cn" ? "人在线" : "connected"}`
+                        : language === "cn"
+                          ? "基于 pure-Rust WebRTC + VideoToolbox H.264，手机或浏览器扫码打开即可超低延迟控机。"
+                          : "Pure-Rust WebRTC + H.264 host for browser & mobile viewing."}
+                    </span>
+                  </div>
+                  <div className="inline-actions">
+                    <button
+                      type="button"
+                      className={
+                        webrtcStatus?.hosting
+                          ? "secondary-button compact-button"
+                          : "primary-button compact-button"
+                      }
+                      disabled={isRemoteBusy}
+                      onClick={() => void handleToggleWebRtcBrowserHost()}
+                    >
+                      {webrtcStatus?.hosting
+                        ? language === "cn"
+                          ? "停止网页端"
+                          : "Stop Web Host"
+                        : language === "cn"
+                          ? "启动 WebRTC 网页端"
+                          : "Start WebRTC Host"}
+                    </button>
+                    {layout.remoteAccess?.signalingUrl?.trim() ? (
+                      <button
+                        type="button"
+                        className="secondary-button compact-button"
+                        disabled={isRemoteBusy}
+                        onClick={() => void handleToggleWebRtcSignaling()}
+                      >
+                        {webrtcStatus?.signalingState === "ready" ||
+                        webrtcStatus?.signalingState === "connecting"
+                          ? language === "cn"
+                            ? "断开信令"
+                            : "Disconnect Signaling"
+                          : language === "cn"
+                            ? "上线信令服务"
+                            : "Connect Signaling"}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {webrtcStatus?.hosting && webrtcQrMatrix && webrtcStatus.browserUrls[0] ? (
+                  <div className="settings-group-block qr-card-row">
+                    <div className="qr-svg-wrap" title={webrtcStatus.browserUrls[0]}>
+                      <svg
+                        viewBox={`0 0 ${webrtcQrMatrix.size + 4} ${webrtcQrMatrix.size + 4}`}
+                        className="qr-svg-code"
+                      >
+                        <rect
+                          width={webrtcQrMatrix.size + 4}
+                          height={webrtcQrMatrix.size + 4}
+                          fill="#ffffff"
+                          rx="2"
+                        />
+                        {webrtcQrMatrix.modules.map((row, y) =>
+                          row.map((dark, x) =>
+                            dark ? (
+                              <rect
+                                key={`${x}-${y}`}
+                                x={x + 2}
+                                y={y + 2}
+                                width={1.03}
+                                height={1.03}
+                                fill="#0f172a"
+                              />
+                            ) : null,
+                          ),
+                        )}
+                      </svg>
+                    </div>
+                    <div className="qr-meta-col">
+                      <strong>
+                        {language === "cn"
+                          ? "扫码用浏览器直接控制本机（WebRTC）"
+                          : "Scan to Control via Browser (WebRTC)"}
+                      </strong>
+                      <code className="qr-url-code">{webrtcStatus.browserUrls[0]}</code>
+                      <div className="inline-actions">
+                        <button
+                          type="button"
+                          className="secondary-button compact-button"
+                          onClick={() =>
+                            void writeClipboardText(webrtcStatus.browserUrls[0])
+                          }
+                        >
+                          {language === "cn" ? "复制链接" : "Copy URL"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </section>
+
+            <section className="settings-section">
+              <div className="settings-section-head">
+                <h3 className="settings-section-title">
+                  {language === "cn"
+                    ? "发起远程控制（QUIC 专线 & Direct IP & 识别码）"
+                    : "Connect to Remote Desktop"}
+                </h3>
+                <label className="inline-actions" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={remotePreferH264}
+                    onChange={(e) => setRemotePreferH264(e.target.checked)}
+                  />
+                  <span>{language === "cn" ? "macOS 对端优先 H.264 硬编" : "Prefer H.264"}</span>
+                </label>
+              </div>
+              <div className="settings-group-card">
+                {layout.devices.filter((d) => d.role !== "local").length > 0 ? (
+                  <div className="settings-group-block">
+                    <div className="rd-peer-list">
+                      {layout.devices
+                        .filter((device) => device.role !== "local")
+                        .map((device) => (
+                        <div key={device.id} className="rd-peer-item">
+                          <div className="rd-peer-meta">
+                            <strong>
+                              {device.name} {device.online ? "· 在线" : "· 离线"}
+                            </strong>
+                            <span>
+                              {device.platform} · {device.host} · QUIC {device.quicPort || device.transportPort + 1}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="primary-button compact-button"
+                            disabled={isRemoteBusy}
+                            onClick={() => void handleStartQuicRemote({ deviceId: device.id })}
+                          >
+                            {language === "cn" ? "QUIC 远程桌面" : "Control (QUIC)"}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="settings-group-block">
+                  <div className="settings-row-label" style={{ marginBottom: 8 }}>
+                    <strong>
+                      {language === "cn"
+                        ? "Direct IP 直连（局域网 / Tailscale / EasyTier / 公网端口）"
+                        : "Direct IP Connect (QUIC)"}
+                    </strong>
+                    <span>
+                      {language === "cn"
+                        ? "参考 CrossDesk Direct IP：直接输入对方 IP 或组网 IP（可选 :端口 与访问密码）建立加密控制。"
+                        : "Connect directly via LAN, Tailscale/EasyTier, or forwarded IP[:port]."}
+                    </span>
+                  </div>
+                  <div className="devices-manual-form">
+                    <input
+                      value={remoteDirectHost}
+                      onChange={(e) => setRemoteDirectHost(e.target.value)}
+                      placeholder="192.168.8.19 或 100.x.x.x:47833"
+                    />
+                    <input
+                      type="password"
+                      value={remoteDirectPassword}
+                      onChange={(e) => setRemoteDirectPassword(e.target.value)}
+                      placeholder={language === "cn" ? "密码（已配对可留空）" : "Password (optional)"}
+                    />
+                    <button
+                      type="button"
+                      className="primary-button compact-button"
+                      disabled={isRemoteBusy || !remoteDirectHost.trim()}
+                      onClick={() =>
+                        void handleStartQuicRemote({ directHost: remoteDirectHost.trim() })
+                      }
+                    >
+                      {language === "cn" ? "直连控制" : "Connect"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-group-block">
+                  <div className="settings-row-label" style={{ marginBottom: 8 }}>
+                    <strong>
+                      {language === "cn"
+                        ? "识别码跨网连接（WSS 信令 + WebRTC NAT 打洞 / TURN）"
+                        : "Device ID Connect (WebRTC Signaling)"}
+                    </strong>
+                    <span>
+                      {webrtcStatus?.signalingDetail ||
+                        (language === "cn"
+                          ? "在「设置 → 网络」填入 WSS 信令地址后，输入对方 9 位 ID 与密码即可跨外网打洞连接。"
+                          : "Configure WSS signaling in Settings -> Network, then dial 9-digit ID.")}
+                    </span>
+                  </div>
+                  <div className="devices-manual-form">
+                    <input
+                      value={remoteTargetId}
+                      onChange={(e) => setRemoteTargetId(e.target.value)}
+                      placeholder={language === "cn" ? "对方 9 位设备识别码" : "Remote 9-digit ID"}
+                    />
+                    <input
+                      type="password"
+                      value={remoteTargetPassword}
+                      onChange={(e) => setRemoteTargetPassword(e.target.value)}
+                      placeholder={language === "cn" ? "对方访问密码" : "Access password"}
+                    />
+                    <button
+                      type="button"
+                      className="secondary-button compact-button"
+                      disabled={isRemoteBusy || !remoteTargetId.trim()}
+                      onClick={() => void handleConnectWebRtcById()}
+                    >
+                      {language === "cn" ? "ID 穿透连接" : "Connect by ID"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="settings-section">
+              <div className="settings-section-head">
+                <h3 className="settings-section-title">
+                  {language === "cn"
+                    ? "免服务器跨外网 P2P 连接码（STUN / TURN 无信令握手）"
+                    : "Serverless Cross-NAT P2P Handshake (STUN / TURN)"}
+                </h3>
+                <span className="settings-disclosure-pill">Zero-Server</span>
+              </div>
+              <div className="settings-group-card">
+                <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                  <div className="inline-actions" style={{ justifyContent: "space-between" }}>
+                    <strong>
+                      {language === "cn" ? "1. 被控端：生成 P2P 连接码" : "1. Host: Generate Offer Code"}
+                    </strong>
+                    <div className="inline-actions">
+                      <button
+                        type="button"
+                        className="primary-button compact-button"
+                        disabled={isRemoteBusy}
+                        onClick={() => void handleCreateWebRtcOffer()}
+                      >
+                        {language === "cn" ? "生成连接码" : "Generate Offer"}
+                      </button>
+                      {remoteOfferOutput ? (
+                        <button
+                          type="button"
+                          className="secondary-button compact-button"
+                          onClick={() => void writeClipboardText(remoteOfferOutput)}
+                        >
+                          {language === "cn" ? "复制连接码" : "Copy"}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  {remoteOfferOutput ? (
+                    <textarea className="rd-token-box" readOnly value={remoteOfferOutput} />
+                  ) : null}
+                </div>
+
+                <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                  <strong>
+                    {language === "cn"
+                      ? "2. 控制端：粘贴连接码 → 自动打开远控窗口并生成应答码"
+                      : "2. Controller: Paste Offer Code → Open Viewer & Answer Code"}
+                  </strong>
+                  <textarea
+                    className="rd-token-box"
+                    value={remoteOfferInput}
+                    onChange={(e) => setRemoteOfferInput(e.target.value)}
+                    placeholder="kvmflow-rtc1:..."
+                  />
+                  <div className="inline-actions">
+                    <input
+                      type="password"
+                      style={{ width: 150 }}
+                      value={remoteTargetPassword}
+                      onChange={(e) => setRemoteTargetPassword(e.target.value)}
+                      placeholder={language === "cn" ? "被控端访问密码" : "Host password"}
+                    />
+                    <button
+                      type="button"
+                      className="primary-button compact-button"
+                      disabled={isRemoteBusy || !remoteOfferInput.trim()}
+                      onClick={() => void handleAcceptWebRtcOffer()}
+                    >
+                      {language === "cn" ? "接受并连接" : "Accept & Open Viewer"}
+                    </button>
+                    {remoteAnswerOutput ? (
+                      <button
+                        type="button"
+                        className="secondary-button compact-button"
+                        onClick={() => void writeClipboardText(remoteAnswerOutput)}
+                      >
+                        {language === "cn" ? "复制应答码" : "Copy Answer"}
+                      </button>
+                    ) : null}
+                  </div>
+                  {remoteAnswerOutput ? (
+                    <textarea className="rd-token-box" readOnly value={remoteAnswerOutput} />
+                  ) : null}
+                </div>
+
+                <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                  <strong>
+                    {language === "cn"
+                      ? "3. 被控端：粘贴控制端回传的应答码完成穿透"
+                      : "3. Host: Paste Answer Code to Complete Punching"}
+                  </strong>
+                  <textarea
+                    className="rd-token-box"
+                    value={remoteAnswerInput}
+                    onChange={(e) => setRemoteAnswerInput(e.target.value)}
+                    placeholder="kvmflow-ans1:..."
+                  />
+                  <div className="inline-actions">
+                    <button
+                      type="button"
+                      className="primary-button compact-button"
+                      disabled={isRemoteBusy || !remoteAnswerInput.trim()}
+                      onClick={() => void handleCompleteWebRtcAnswer()}
+                    >
+                      {language === "cn" ? "完成 P2P 握手" : "Complete P2P Handshake"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              {remoteFeedback ? (
+                <p className="inline-feedback" style={{ marginTop: 10 }}>
+                  {remoteFeedback}
+                </p>
+              ) : null}
+            </section>
+          </div>
         </section>
       ) : null}
 
@@ -5570,6 +6238,128 @@ function App() {
                     ) : null}
                   </div>
                 </section>
+
+                <section className="settings-section">
+                  <div className="settings-section-head">
+                    <h3 className="settings-section-title">
+                      {language === "cn"
+                        ? "远程连接与 WebRTC NAT 穿透（STUN / TURN / WSS）"
+                        : "Remote Desktop & WebRTC NAT Traversal"}
+                    </h3>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "自建 WSS 信令服务器（可选）" : "WSS Signaling URL"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "支持类似 CrossDesk / RustDesk 的 9 位识别码跨网直连，例如 wss://signal.example.com/ws"
+                            : "Optional WSS signaling server for 9-digit device ID dialing."}
+                        </span>
+                      </div>
+                      <input
+                        value={layout.remoteAccess?.signalingUrl ?? ""}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          updateLayout((current) => ({
+                            ...current,
+                            remoteAccess: {
+                              ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                              signalingUrl: v,
+                            },
+                          }));
+                        }}
+                        placeholder="wss://signal.example.com/ws"
+                      />
+                    </div>
+
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>STUN Servers</strong>
+                        <span>
+                          {language === "cn"
+                            ? "逗号分隔的 STUN 地址，用于 UDP 打洞获取公网映射地址。"
+                            : "Comma-separated STUN URLs for NAT hole punching."}
+                        </span>
+                      </div>
+                      <input
+                        value={(layout.remoteAccess?.stunServers ?? defaultLayout.remoteAccess!.stunServers).join(", ")}
+                        onChange={(e) => {
+                          const list = e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          updateLayout((current) => ({
+                            ...current,
+                            remoteAccess: {
+                              ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                              stunServers: list,
+                            },
+                          }));
+                        }}
+                        placeholder="stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478"
+                      />
+                    </div>
+
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>{language === "cn" ? "TURN 中继服务器（Coturn，可选）" : "TURN Relay Server (Optional)"}</strong>
+                        <span>
+                          {language === "cn"
+                            ? "对称型 NAT 打洞失败时自动回退中继转发，格式如 turn:your-vps:3478"
+                            : "Fallback Coturn relay URL when strict NAT blocks direct P2P."}
+                        </span>
+                      </div>
+                      <div className="devices-manual-form">
+                        <input
+                          value={layout.remoteAccess?.turnUrl ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnUrl: v,
+                              },
+                            }));
+                          }}
+                          placeholder="turn:your-vps:3478"
+                        />
+                        <input
+                          value={layout.remoteAccess?.turnUsername ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnUsername: v,
+                              },
+                            }));
+                          }}
+                          placeholder={language === "cn" ? "TURN 用户名" : "TURN username"}
+                        />
+                        <input
+                          type="password"
+                          value={layout.remoteAccess?.turnPassword ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnPassword: v,
+                              },
+                            }));
+                          }}
+                          placeholder={language === "cn" ? "TURN 凭证" : "TURN credential"}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </section>
               </div>
             ) : null}
 
@@ -5928,6 +6718,128 @@ function App() {
                           : null}
                       </>
                     ) : null}
+                  </div>
+                </section>
+
+                <section className="settings-section">
+                  <div className="settings-section-head">
+                    <h3 className="settings-section-title">
+                      {language === "cn"
+                        ? "远程连接与 WebRTC NAT 穿透（STUN / TURN / WSS）"
+                        : "Remote Desktop & WebRTC NAT Traversal"}
+                    </h3>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "自建 WSS 信令服务器（可选）" : "WSS Signaling URL"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "支持类似 CrossDesk / RustDesk 的 9 位识别码跨网直连，例如 wss://signal.example.com/ws"
+                            : "Optional WSS signaling server for 9-digit device ID dialing."}
+                        </span>
+                      </div>
+                      <input
+                        value={layout.remoteAccess?.signalingUrl ?? ""}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          updateLayout((current) => ({
+                            ...current,
+                            remoteAccess: {
+                              ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                              signalingUrl: v,
+                            },
+                          }));
+                        }}
+                        placeholder="wss://signal.example.com/ws"
+                      />
+                    </div>
+
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>STUN Servers</strong>
+                        <span>
+                          {language === "cn"
+                            ? "逗号分隔的 STUN 地址，用于 UDP 打洞获取公网映射地址。"
+                            : "Comma-separated STUN URLs for NAT hole punching."}
+                        </span>
+                      </div>
+                      <input
+                        value={(layout.remoteAccess?.stunServers ?? defaultLayout.remoteAccess!.stunServers).join(", ")}
+                        onChange={(e) => {
+                          const list = e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          updateLayout((current) => ({
+                            ...current,
+                            remoteAccess: {
+                              ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                              stunServers: list,
+                            },
+                          }));
+                        }}
+                        placeholder="stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478"
+                      />
+                    </div>
+
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>{language === "cn" ? "TURN 中继服务器（Coturn，可选）" : "TURN Relay Server (Optional)"}</strong>
+                        <span>
+                          {language === "cn"
+                            ? "对称型 NAT 打洞失败时自动回退中继转发，格式如 turn:your-vps:3478"
+                            : "Fallback Coturn relay URL when strict NAT blocks direct P2P."}
+                        </span>
+                      </div>
+                      <div className="devices-manual-form">
+                        <input
+                          value={layout.remoteAccess?.turnUrl ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnUrl: v,
+                              },
+                            }));
+                          }}
+                          placeholder="turn:your-vps:3478"
+                        />
+                        <input
+                          value={layout.remoteAccess?.turnUsername ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnUsername: v,
+                              },
+                            }));
+                          }}
+                          placeholder={language === "cn" ? "TURN 用户名" : "TURN username"}
+                        />
+                        <input
+                          type="password"
+                          value={layout.remoteAccess?.turnPassword ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnPassword: v,
+                              },
+                            }));
+                          }}
+                          placeholder={language === "cn" ? "TURN 凭证" : "TURN credential"}
+                        />
+                      </div>
+                    </div>
                   </div>
                 </section>
               </div>
@@ -6394,6 +7306,128 @@ function App() {
                     ) : null}
                   </div>
                 </section>
+
+                <section className="settings-section">
+                  <div className="settings-section-head">
+                    <h3 className="settings-section-title">
+                      {language === "cn"
+                        ? "远程连接与 WebRTC NAT 穿透（STUN / TURN / WSS）"
+                        : "Remote Desktop & WebRTC NAT Traversal"}
+                    </h3>
+                  </div>
+                  <div className="settings-group-card">
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>
+                          {language === "cn" ? "自建 WSS 信令服务器（可选）" : "WSS Signaling URL"}
+                        </strong>
+                        <span>
+                          {language === "cn"
+                            ? "支持类似 CrossDesk / RustDesk 的 9 位识别码跨网直连，例如 wss://signal.example.com/ws"
+                            : "Optional WSS signaling server for 9-digit device ID dialing."}
+                        </span>
+                      </div>
+                      <input
+                        value={layout.remoteAccess?.signalingUrl ?? ""}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          updateLayout((current) => ({
+                            ...current,
+                            remoteAccess: {
+                              ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                              signalingUrl: v,
+                            },
+                          }));
+                        }}
+                        placeholder="wss://signal.example.com/ws"
+                      />
+                    </div>
+
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>STUN Servers</strong>
+                        <span>
+                          {language === "cn"
+                            ? "逗号分隔的 STUN 地址，用于 UDP 打洞获取公网映射地址。"
+                            : "Comma-separated STUN URLs for NAT hole punching."}
+                        </span>
+                      </div>
+                      <input
+                        value={(layout.remoteAccess?.stunServers ?? defaultLayout.remoteAccess!.stunServers).join(", ")}
+                        onChange={(e) => {
+                          const list = e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          updateLayout((current) => ({
+                            ...current,
+                            remoteAccess: {
+                              ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                              stunServers: list,
+                            },
+                          }));
+                        }}
+                        placeholder="stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478"
+                      />
+                    </div>
+
+                    <div className="settings-group-block" style={{ display: "grid", gap: 8 }}>
+                      <div className="settings-row-label">
+                        <strong>{language === "cn" ? "TURN 中继服务器（Coturn，可选）" : "TURN Relay Server (Optional)"}</strong>
+                        <span>
+                          {language === "cn"
+                            ? "对称型 NAT 打洞失败时自动回退中继转发，格式如 turn:your-vps:3478"
+                            : "Fallback Coturn relay URL when strict NAT blocks direct P2P."}
+                        </span>
+                      </div>
+                      <div className="devices-manual-form">
+                        <input
+                          value={layout.remoteAccess?.turnUrl ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnUrl: v,
+                              },
+                            }));
+                          }}
+                          placeholder="turn:your-vps:3478"
+                        />
+                        <input
+                          value={layout.remoteAccess?.turnUsername ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnUsername: v,
+                              },
+                            }));
+                          }}
+                          placeholder={language === "cn" ? "TURN 用户名" : "TURN username"}
+                        />
+                        <input
+                          type="password"
+                          value={layout.remoteAccess?.turnPassword ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateLayout((current) => ({
+                              ...current,
+                              remoteAccess: {
+                                ...(current.remoteAccess ?? defaultLayout.remoteAccess!),
+                                turnPassword: v,
+                              },
+                            }));
+                          }}
+                          placeholder={language === "cn" ? "TURN 凭证" : "TURN credential"}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </section>
               </div>
             ) : null}
           </div>
@@ -6534,6 +7568,17 @@ function App() {
             ) : null}
           </div>
         </div>
+      ) : null}
+
+      {activeViewerSession ? (
+        <RemoteDesktopViewer
+          session={activeViewerSession}
+          language={language}
+          onClose={() => {
+            setActiveViewerSession(null);
+            void stopRemoteDesktopViewer();
+          }}
+        />
       ) : null}
     </main>
   );
@@ -6831,6 +7876,15 @@ function SidebarDisplayExtendIcon() {
       <rect x="2.5" y="4.5" width="9.5" height="8" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.6" />
       <rect x="13.5" y="6" width="4" height="8.5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.5" />
       <path d="M5 15.5h5M8 8.5h7m-2-1.7 2 1.7-2 1.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function SidebarRemoteDesktopIcon() {
+  return (
+    <svg className="sidebar-svg-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M7 16.8h6M10 14v2.8M7.5 8.8l2-2 2.2 2.2 2-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }

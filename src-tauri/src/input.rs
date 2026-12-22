@@ -10595,6 +10595,7 @@ mod tests {
             prevent_sleep: false,
             edge_corner_deadzone_px: 0,
             auto_pause_fullscreen: false,
+            remote_access: Default::default(),
         }
     }
 
